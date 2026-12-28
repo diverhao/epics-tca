@@ -12,8 +12,20 @@ An [EPICS](https://epics-controls.org/) client for Channel Access (CA) and PV Ac
 
 ## Install
 
+Version 2 is not on npm: `npm install epics-tca` gives you version 1. Make the package file from this repository instead:
+
 ```sh
-npm install epics-tca
+git clone https://github.com/diverhao/epics-tca.git
+cd epics-tca
+npm ci
+npm test
+npm pack
+```
+
+The result is `epics-tca-2.0.0.tgz`. Copy it into your project and install it there:
+
+```sh
+npm install ./epics-tca-2.0.0.tgz
 ```
 
 TypeScript projects also need `@types/node`.
