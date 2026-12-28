@@ -28,7 +28,7 @@ export class WSServer {
         this.clients = {};
         this.context.initialize();
         GlobalMethods.infoLog(`Context initialization finished with following settings:`);
-        GlobalMethods.infoLog(this.context.getEnv());
+        GlobalMethods.infoLog(this.context.getEnvInstance().getEnv());
         this.createWebSocketServer(port);
 
         setInterval(() => {
@@ -102,11 +102,11 @@ export class WSServer {
     };
 
     getChannelMonitorsByChannelName = (channelName: string): ChannelMonitor[] | undefined => {
-        const channel = this.context.getResolvedChannelsByName()[channelName];
+        const channel = this.context.getChannel(channelName, "ca");
         if (channel === undefined) {
             return undefined;
         }
-        return Object.values(channel.monitors);
+        return [...channel.getMonitors()];
     };
 
     sendChannelMonitorDataToClients = (subscriptionId: number, channelData: Record<string, any> & type_channelData) => {

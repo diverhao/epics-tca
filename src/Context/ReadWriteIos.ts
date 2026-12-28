@@ -1,171 +1,116 @@
-import { Channel } from "../Channel/Channel";
-import { GlobalMethods } from "../Global/GlobalMethods";
-import { Promises, type_promise } from "../Promises/Promises";
+import type { Channel } from "../Channel/Channel";
 
-export enum IO_TYPES {
-    CA_PROTO_READ_NOTIFY = 15,
-    CA_PROTO_WRITE_NOTIFY = 19,
-    CA_PROTO_WRITE = 4,
-}
-
-interface type_io extends type_promise {
+type type_io = {
     channel: Channel;
-    type: IO_TYPES;
-}
+    decode: (reply: any) => any;
+    resolve: (result: any) => void;
+    reject: (reason: any) => void;
+    timer: NodeJS.Timeout | undefined;
+};
 
 /**
- * Used in Context, a singleton class for read and write commands
+ * The read and write requests of a Context that wait for the reply of a server.
  * 
- * Used by
- *  - CA_PROTO_READ_NOTIFY 0x0f
- *  - CA_PROTO_WRITE_NOTIFY 0x13
- *  - CA_PROTO_WRITE 0x04
- * in object Channel.
- * 
- * How to use:
- *  (1) add an IO: const ioID = ReadWriteIos.appendIo(...)
- *  (2) block the function using below pattern
- *      const promiseObj = ReadWriteIos.getPromise(ioID), await promiseObj
- *  (3) at some point, resolve the IO:
- *      ReadWriteIos.resolveIo(...)
- * 
- * The IO ID is unique all cross the Context. If the IO ID is used up, the
- * oldest will be rejected.
+ * The ID of a request is sent to the server and comes back in its reply. It is unique in the whole Context, 
+ * also among the subscriptions of the channel monitors, which take their IDs from here.
  */
-export class ReadWriteIos extends Promises {
-    queue: Record<string, type_io> = {};
-    // the most recent id
+export class ReadWriteIos {
+    private readonly ios: Map<number, type_io> = new Map();
+    // a lost or closed channel ends its own requests without looking at those of all other channels
+    private readonly idsByChannel: Map<Channel, Set<number>> = new Map();
     private recentId: number = -1;
-    private constructor() {
-        super();
-    }
-
-    public static instance: ReadWriteIos;
-
-    public static getInstance = () => {
-        if (ReadWriteIos.instance) {
-            return this.instance;
-        } else {
-            return new ReadWriteIos();
-        }
-    };
 
     /**
-     * @param {number | undefined} timeout Timeout time for the IO, unit second
+     * Generate an ID, 4 bytes.
+     * 
+     * There are 4,294,967,295 of them. With 100 requests per second they last for 1.36 years, then the old ones are used again.
      */
-    // timeout = second
-    appendIo(channel: Channel, type: IO_TYPES, rejectAndReplaceExisting: boolean = true, timeout: number | undefined = undefined) {
-        const newId = this.obtainAnId();
-        this.appendPromise(newId.toString(),
-            rejectAndReplaceExisting,
-            {
-                channel: channel,
-                type: type,
-            }, timeout);
-        return newId;
+    obtainAnId(): number {
+        const id = this.recentId + 1 >= 0xffffffff ? 0 : this.recentId + 1;
+        this.rejectIo(id, `Used up IO IDs, ${id} is rejected for a new IO`);
+        this.recentId = id;
+        return id;
     }
 
     /**
-     * Force to use a user-provided IO ID
+     * Send a request and wait for its reply.
      * 
-     * useful in PVA protocol where we have to reuse the ioid for init and formal commands
+     * @param {(id: number) => void} send Send the message with this ID to the server
      * 
-     * if this IO ID is still alive, reject it.
+     * @param {number | undefined} timeout Time to wait for the reply in second, undefined means forever
+     * 
+     * @param {number} id A PVA operation consists of two requests with the same ID. Provide it for the second one.
+     *
+     * @param {(reply: any) => any} decode Convert the reply before the next message of the server is handled. A PVA value may
+     *                                     define a type that the next message refers to, and a newer value of a CA channel
+     *                                     must not be replaced by this one.
+     *
+     * @throws when the message cannot be sent, the server refuses the request or does not reply in time, the reply cannot be
+     *         decoded, or the channel is lost
      */
-    appendIoWithId(channel: Channel, type: IO_TYPES, rejectAndReplaceExisting: boolean = true, timeout: number | undefined = undefined, newId: number) {
-        this.rejectIo(newId, `IO ID ${newId} rejected: it is replaced in appendIoWithId()`);
-        // const newId = this.obtainAnId();
-        this.appendPromise(newId.toString(),
-            rejectAndReplaceExisting,
-            {
-                channel: channel,
-                type: type,
-            }, timeout);
-        return newId;
+    request(
+        channel: Channel,
+        send: (id: number) => void,
+        timeout: number | undefined,
+        id: number = this.obtainAnId(),
+        decode: (reply: any) => any = reply => reply,
+    ): Promise<any> {
+        this.rejectIo(id, `IO ID ${id} is used for a new request`);
+        const { promise: reply, resolve, reject } = Promise.withResolvers<any>();
+        const timer = timeout === undefined ? undefined : setTimeout(() => this.rejectIo(id, "timeout"), timeout * 1000);
+        this.ios.set(id, { channel, decode, resolve, reject, timer });
+        const ids = this.idsByChannel.get(channel) ?? new Set();
+        this.idsByChannel.set(channel, ids.add(id));
+        try {
+            send(id);
+        } catch (e) {
+            this.rejectIo(id, e);
+        }
+        return reply;
     }
 
-    /**
-     * generate an IOID for channel access commands 0x0f, 0x13 and 0x04
-     * 
-     * 4 bytes, 0xffffffff = 4,294,967,295. Each year has 31,536,000 seconds, assuming each second
-     * we issue 100 read/write IOs, it could run 1.38 years.
-     */
-    obtainAnId = (): number => {
-        let newId = this.recentId + 1;
-        if (newId >= 0xffffffff || newId < 0) {
-            newId = 0;
+    resolveIo(id: number, reply: any) {
+        const io = this.remove(id);
+        try {
+            io?.resolve(io.decode(reply));
+        } catch (e) {
+            io?.reject(e);
         }
-        // reject it anyway, has minimum side effect
-        this.rejectIo(newId, `Used up IO IDs, ${newId} is rejected for new IO`);
-
-        this.recentId = newId;
-        return newId;
-    };
-
-    getRecentIoId = () => {
-        return this.recentId;
     }
 
-    // --------------- promise --------------
-
-    getIo = (id: number) => {
-        return this.getPromiseWrapper(id.toString());
-    };
-
-    getAllIos = () => {
-        return this.queue;
-    };
-
-    getIoPromise = (id: number) => {
-        return this.getPromise(id.toString());
-    };
-
-    // -------------- resolve ---------------
-
-    getIoResolveFunc = (id: number) => {
-        return this.getResolveFunc(id.toString());
-    };
-
-    resolveIo = (id: number, result: any) => {
-        this.resolvePromise(id.toString(), result);
-    };
-
-    // --------------- reject --------------
-
-    getIoAllRejectFunc = () => {
-        return this.getAllRejectFuncs();
-    };
-
-    getIoRejectFunc = (id: number) => {
-        return this.getRejectFunc(id.toString());
-    };
-
-    rejectAllIos = (reason: any) => {
-        this.rejectAllPromises(reason);
-    };
-
-    rejectIo = (id: number, reason: any) => {
-        this.rejectPromise(id.toString(), reason);
-    };
-
-    rejectChannelIos = (channelName: string) => {
-        const idStrs = Object.keys(this.queue);
-        for (let idStr of idStrs) {
-            const io = this.queue[idStr];
-            if (io.channel.getName() === channelName) {
-                this.rejectIo(parseInt(idStr), `All read/write IOs are rejected for channel ${channelName}`);
-            }
-        }
-    };
-
-    // --------------- channel --------------
-
-    getChannel = (ioId: number) => {
-        const io = this.queue[`${ioId}`];
-        if (io !== undefined) {
-            return io["channel"];
-        }
-        return undefined;
+    rejectIo(id: number, reason: any) {
+        this.remove(id)?.reject(reason);
     }
 
+    rejectChannelIos(channel: Channel) {
+        for (const id of this.idsByChannel.get(channel) ?? []) {
+            this.rejectIo(id, `All read/write IOs are rejected for channel ${channel.getName()}`);
+        }
+    }
+
+    rejectAllIos(reason: any) {
+        for (const id of this.ios.keys()) {
+            this.rejectIo(id, reason);
+        }
+    }
+
+    /** IDs of the requests that wait for a reply */
+    getPendingIds(): number[] {
+        return [...this.ios.keys()];
+    }
+
+    private remove(id: number): type_io | undefined {
+        const io = this.ios.get(id);
+        if (io === undefined) {
+            return undefined;
+        }
+        this.ios.delete(id);
+        clearTimeout(io.timer);
+        const ids = this.idsByChannel.get(io.channel);
+        ids?.delete(id);
+        if (ids?.size === 0) {
+            this.idsByChannel.delete(io.channel);
+        }
+        return io;
+    }
 }

@@ -1,6 +1,62 @@
-import { Channel_DBR_TYPES, type_dbr_meta, type_dbr_meta_all, type_dbr_value, type_dbrData } from "./Channel";
-import { DbrStruct, type_DBR_meta_struct_props } from "./DbrStruct";
+import { Channel_DBR_TYPES, type_dbr_meta, type_dbr_value } from "./Channel";
+import { dbrStructs, type_dbr_meta_field } from "./DbrStruct";
+import { readCaHeader } from "../Global/GlobalMethods";
 
+const ENUM_STATES = 16;
+const ENUM_STRING_SIZE = 26;
+
+/** Read a text of a fixed size that may end earlier with 0 */
+const readText = (buffer: Buffer, offset: number, size: number): string => {
+    const end = buffer.indexOf(0, offset);
+    return buffer.toString("utf8", offset, end === -1 || end > offset + size ? offset + size : end);
+}
+
+function readMetaField(payload: Buffer, { type, size, offset }: type_dbr_meta_field): number | string | string[] {
+    switch (type) {
+        case "int":
+            return payload.readIntBE(offset, size);
+        case "uint":
+            return payload.readUIntBE(offset, size);
+        // a limit is NaN when it is not defined in the record
+        case "float":
+            return payload.readFloatBE(offset);
+        case "double":
+            return payload.readDoubleBE(offset);
+        case "string":
+            return readText(payload, offset, size);
+        case "string[]":
+            return Array.from({ length: ENUM_STATES }, (_, index) => readText(payload, offset + index * ENUM_STRING_SIZE, ENUM_STRING_SIZE - 1));
+    }
+}
+
+/**
+ * Convert an input to a number. A text must be a number as a whole: a server refuses "12abc", so it must not be written as 12.
+ * 
+ * @throws when it is not a number
+ */
+function toNumber(input: number | string): number {
+    if (typeof input === "number") {
+        return input;
+    }
+    const value = input.trim() === "" ? NaN : Number(input);
+    if (!Number.isFinite(value)) {
+        throw new Error(`Fail to parse "${input}" to number.`);
+    }
+    return value;
+}
+
+/**
+ * Convert an input to an integer, without the digits after the decimal point.
+ * 
+ * @throws when it is not a finite number
+ */
+function toInteger(input: number | string): number {
+    const value = Math.trunc(toNumber(input));
+    if (!Number.isFinite(value)) {
+        throw new Error(`${input} is not an integer.`);
+    }
+    return value;
+}
 
 /**
  * Represent the DBR type data defined in
@@ -8,20 +64,8 @@ import { DbrStruct, type_DBR_meta_struct_props } from "./DbrStruct";
  * 
  * Each Channel object has one such object representing the **most recent** DBR type data for
  * this Channel that comes from caget and camonitor.
- * 
- * assigned after the CA_PROTO_CREATE_CHAN
  */
 export class Dbr {
-    private buffer: Buffer;
-
-    // changed when receiving CA_PROTO_READ_NOTIFY
-    // it is not the intrinsic DBR type of this channel on IOC
-    private type: Channel_DBR_TYPES = Channel_DBR_TYPES.NOT_AVAILABLE;
-
-    // it is the value count of the current DBR data
-    // it is not the intrinsic value count of the channel on IOC
-    private valueCount: number = -1;
-
     // meta data, dbr type dependent
     // e.g. DBR_SHORT has no meta data, 
     //      DBR_TIME_CHAR has status, severity, secondsSinceEpoch, and nanoSeconds
@@ -31,347 +75,163 @@ export class Dbr {
     // channel value, cannot be undefined
     private value: type_dbr_value = [];
 
-    constructor() {
-        this.buffer = Buffer.alloc(1);
+    /**
+     * Take over the data of a CA_PROTO_READ_NOTIFY or CA_PROTO_EVENT_ADD message.
+     * 
+     * @throws when the data cannot be decoded
+     */
+    decodeMessage(message: Buffer) {
+        const { headerSize, payloadSize, dataType, dataCount } = readCaHeader(message);
+        this.decodeBuffer(message.subarray(headerSize, headerSize + payloadSize), dataType, dataCount);
     }
 
     /**
      * Convert the **payload** buffer data from CA server to local type data
      * 
-     * Buffer is the following message's payload from the CA server
-     *  (1) CA_PROTO_READ, 
-     *  (2) CA_PROTO_READ_NOTIFY, or 
-     *  (3) CA_PROTO_EVENT_ADD
-     * 
-     * @param {Buffer} buffer The payload part of the buffer that comes from the above Channel Access message
-     *                        It contains the meta data and value data
+     * @param {Buffer} payload It contains the meta data and value data
      * 
      * @param {Channel_DBR_TYPES} dbrType The DBR type of the payload buffer
      *                                    
      * @param {number} valueCount The number of values
      * 
-     * @returns {void} It updates Dbr.buffer, Dbr.type, Dbr.valueCount, Dbr.meta and Dbr.value
-     * 
      * @throws when the data cannot be decoded
      */
-    public decodeBuffer = (payloadBuffer: Buffer, dbrType: Channel_DBR_TYPES, valueCount: number) => {
-        // if buffer size is not 8 times, throw an exception
-        if (payloadBuffer.length % 8 !== 0) {
+    decodeBuffer(payload: Buffer, dbrType: Channel_DBR_TYPES, valueCount: number) {
+        if (payload.length % 8 !== 0) {
             throw new Error(`Payload size must be multiple of 8`);
         }
-
-        // -------------------- decode buffer -- meta data -----------------
-        const meta_struct = DbrStruct.DBR_meta_struct_table[dbrType];
-        if (meta_struct === undefined) {
+        const struct = dbrStructs[dbrType];
+        if (struct === undefined) {
             throw new Error(`No such DBR type ${dbrType}`);
         }
 
-        const meta: type_dbr_meta = {};
-        for (let ii = 0; ii < Object.keys(meta_struct).length; ii++) {
-            const fieldName = Object.keys(meta_struct)[ii] as keyof type_dbr_meta_all;
-            const propsData = Object.values(meta_struct)[ii];
-
-            const fieldType = propsData.type;
-            const fieldOffset = propsData.offset;
-            const fieldSize = propsData.size;
-            if (fieldType === "int") {
-                const numberRaw = payloadBuffer.readIntBE(fieldOffset, fieldSize);
-                meta[fieldName] = Number.isNaN(numberRaw) ? 0 : numberRaw as any;
-            } else if (fieldType === "uint") {
-                const numberRaw = payloadBuffer.readUIntBE(fieldOffset, fieldSize);
-                meta[fieldName] = Number.isNaN(numberRaw) ? 0 : numberRaw as any;
-            } else if (fieldType === "float") {
-                const numberRaw = payloadBuffer.readFloatBE(fieldOffset);
-                meta[fieldName] = Number.isNaN(numberRaw) ? 0 : numberRaw as any;
-            } else if (fieldType === "double") {
-                const numberRaw = payloadBuffer.readDoubleBE(fieldOffset);
-                meta[fieldName] = Number.isNaN(numberRaw) ? 0 : numberRaw as any;
-            } else if (fieldType === "string") {
-                meta[fieldName] = payloadBuffer.toString("utf8", fieldOffset, fieldOffset + fieldSize).split("\0")[0] as any;
-            } else if (fieldType === "string[]") {
-                // only for enum 16 x 26 string array
-                let strs: string[] = [];
-                for (let i = 0; i < 16; i++) {
-                    let ptr = i * 26 + 6;
-                    strs.push(
-                        payloadBuffer
-                            .slice(ptr, ptr + 25)
-                            .toString("utf8")
-                            .replaceAll("\0", "")
-                    );
-                }
-                meta[fieldName] = strs as any;
-            } else {
-                throw new Error(`Error meta in ${payloadBuffer}`);
-            }
-        }
-        // --------------- decode buffer -- value data -------------------
-        const bufferSizes = DbrStruct.bufferSizes_table[dbrType];
-        const metaSize = bufferSizes[0];
-        const paddingSize = bufferSizes[1];
-        const elementSize = bufferSizes[2];
-        const valueOffset = metaSize + paddingSize;
-        const valueType = DbrStruct.valueType_table[dbrType];
-
-        // an array
-        let value: (number | string)[] = [];
-        if (valueType === "int") {
-            for (let count = 0; count < valueCount; count++) {
-                const elementOffset = valueOffset + count * elementSize;
-                value.push(payloadBuffer.readIntBE(elementOffset, elementSize));
-            }
-        } else if (valueType === "char") {
-            for (let count = 0; count < valueCount; count++) {
-                const elementOffset = valueOffset + count * elementSize;
-                // "char", not "uchar", range is -128 to 127
-                value.push(payloadBuffer.readIntBE(elementOffset, elementSize));
-            }
-        } else if (valueType === "float") {
-            for (let count = 0; count < valueCount; count++) {
-                const elementOffset = valueOffset + count * elementSize;
-                value.push(payloadBuffer.readFloatBE(elementOffset));
-            }
-        } else if (valueType === "double") {
-            for (let count = 0; count < valueCount; count++) {
-                const elementOffset = valueOffset + count * elementSize;
-                value.push(payloadBuffer.readDoubleBE(elementOffset));
-            }
-        } else if (valueType === "string") {
-            for (let count = 0; count < valueCount; count++) {
-                const elementOffset = valueOffset + count * elementSize;
-                value.push(payloadBuffer.toString("utf8", elementOffset, elementOffset + elementSize).split("\0")[0]);
-            }
-        } else {
-            throw new Error(`Error value in ${payloadBuffer}`);
+        const meta: Record<string, number | string | string[]> = {};
+        for (const field of struct.meta) {
+            meta[field.name] = readMetaField(payload, field);
         }
 
-        if (valueCount !== value.length) {
-            throw new Error(`Failed to decode data: value count in message header does not match the number of values in payload`);
-        } else {
-            if (valueCount === 1 && value.length === 1) {
-                this.value = value[0];
-            } else {
-                this.value = value as type_dbr_value;
-            }
-        }
-
-        // --------------- if the decoding is success, update the data in Dbr ------------
-        if (payloadBuffer.length !== this.buffer.length) {
-            this.buffer = Buffer.alloc(payloadBuffer.length);
-        }
-        // copy the buffer to this.buffer, do not use reference
-        payloadBuffer.copy(this.buffer);
-        // set the DBR type and value count for this object
-        this.setType(dbrType);
-        this.setValueCount(valueCount);
+        const value = this.decodeValues(payload, dbrType, valueCount);
+        this.value = value.length === 1 ? value[0] : value;
         this.meta = meta;
-    };
+    }
+
+    private decodeValues(payload: Buffer, dbrType: Channel_DBR_TYPES, count: number): number[] | string[] {
+        const { type, size, offset } = dbrStructs[dbrType].value;
+        if (offset + size * count > payload.length) {
+            throw new Error(`Payload of ${payload.length} bytes is too short for ${count} values of DBR type ${dbrType}`);
+        }
+        if (type === "string") {
+            return Array.from({ length: count }, (_, index) => readText(payload, offset + index * size, size));
+        }
+        const values: number[] = [];
+        const end = offset + size * count;
+        // one plain loop for each type, large waveforms take most of the time here
+        if (type === "double") {
+            for (let position = offset; position < end; position += size) {
+                values.push(payload.readDoubleBE(position));
+            }
+        } else if (type === "float") {
+            for (let position = offset; position < end; position += size) {
+                values.push(payload.readFloatBE(position));
+            }
+        } else if (type === "int") {
+            for (let position = offset; position < end; position += size) {
+                values.push(payload.readIntBE(position, size));
+            }
+        } else {
+            for (let position = offset; position < end; position += size) {
+                values.push(payload.readUIntBE(position, size));
+            }
+        }
+        return values;
+    }
 
     /**
      * A static method to create payload buffer for CA_PROTO_WRITE and CA_PROTO_WRITE_NOTIFY
      * 
-     * The payload is encoded to the basic type, i.e. dbrType always falls back to 0 - 6
-     * 
-     * Each input element may be 
-     *  - string
-     *  - number
-     * an encoded element in payload might be
-     *  - DBR_STRING: a 40-byte data chunk, each byte is a character
+     * The payload is encoded to a basic type:
+     *  - DBR_STRING: a 40-byte data chunk
      *  - DBR_INT: a 2-byte number
      *  - DBR_FLOAT: a 4-byte number represented by IEEE-754
-     *  - DBR_ENUM: a 2-byte number
-     *  - DBR_CHAR: a 1-byte number
+     *  - DBR_ENUM: a 2-byte number, not negative
+     *  - DBR_CHAR: a 1-byte number. The server uses the same type for signed and unsigned records, so -128 to 255 is accepted.
      *  - DBR_LONG: a 4-byte number
      *  - DBR_DOUBLE: an 8-byte number represented by IEEE-754
      * 
      * @param {type_dbr_value} value Value we want to write
      * 
-     * @param {Channel_DBR_TYPES} dbrType The DBR type we want to send out
+     * @param {Channel_DBR_TYPES} dbrType The DBR type we want to send out, 0 - 6
      * 
-     * @returns {Buffer} The payload buffer
+     * @returns {Buffer} The payload buffer, padded to multiple of 8
      * 
-     * @throws when the provided value does not fit into the available buffer space.
-     *         when the input value array is not consistent through all its elements.
-     *         when input array is empty.
-     *         when input array element is not string type or number type
-     *         when provided DBR type is invalid
-     *         when the provided value cannot be parsed, e.g. parseInt("abcd")
+     * @throws when the value is not a number or string, or an array of one of them.
+     *         when the array is empty.
+     *         when the DBR type is invalid.
+     *         when a value cannot be converted to a number, or does not fit in the DBR type.
      */
-    static encodeBuffer = (value: type_dbr_value, dbrType: Channel_DBR_TYPES): Buffer => {
-        // ------------- determine the user input element's type -------
-        let inputElementType = "";
-        if (Array.isArray(value)) {
-            if (value.length === 0) {
-                // array should be non-empty
-                throw new Error(`Array type value should be a non-empty`);
-            } else {
-                // make sure all elements in value array are the same type
-                inputElementType = typeof value[0];
-                for (let element of value) {
-                    const nthElementType = typeof element;
-                    if (inputElementType !== nthElementType) {
-                        throw new Error("Input value array must be in same type");
-                    }
-                }
-            }
-        } else {
-            inputElementType = typeof value;
+    static encodeBuffer(value: type_dbr_value, dbrType: Channel_DBR_TYPES): Buffer {
+        const values: (number | string)[] = Array.isArray(value) ? value : [value];
+        if (values.length === 0) {
+            throw new Error(`Array type value should be a non-empty`);
         }
-
-        if (inputElementType !== "number" && inputElementType !== "string") {
+        const inputType = typeof values[0];
+        if (inputType !== "number" && inputType !== "string") {
             throw new Error(`Input value's element must be number or string`);
         }
-
-        // -------------- prepare empty buffer ---------------
-        // value count
-        let valueCount = 1;
-        if (Array.isArray(value)) {
-            valueCount = value.length;
+        if (values.some(element => typeof element !== inputType)) {
+            throw new Error("Input value array must be in same type");
         }
-        // one element's size in unit of byte
-        const bufferSizes = DbrStruct.bufferSizes_table[dbrType];
-        if (bufferSizes === undefined) {
+
+        if (!(dbrType >= Channel_DBR_TYPES.DBR_STRING && dbrType <= Channel_DBR_TYPES.DBR_DOUBLE)) {
             throw new Error(`DBR type ${dbrType} is invalid`);
         }
-        const elementSize = bufferSizes[2];
-        // create empty buffer, padded to multiple of 8
-        const usefulBufferSize = elementSize * valueCount;
-        let payloadBuffer = Buffer.alloc(
-            usefulBufferSize % 8 < 0.0001 ? elementSize * valueCount : Math.floor(usefulBufferSize / 8) * 8 + 8
-        );
 
-
-        // --------------- fill in buffer ----------------
-
-        // the type of he value in buffer
-        const valueType = DbrStruct.valueType_table[dbrType];
-        // array of value, if the value is one element, put it to an array
-        let valueArray: string[] | number[] = [];
-        if (typeof value === "number") {
-            valueArray = [value];
-        } else if (typeof value === "string") {
-            valueArray = [value];
-        }
-        else if (Array.isArray(value)) {
-            valueArray = value;
-        } else {
-            throw new Error("Wrong value type, input value must be number | string | number[] | string[]");
-        }
-
-        // inputElementType vs valueType
-        // if the Buffer.writeIntBE() has an error, it throws an exception
-        if (valueType === "int" || valueType === "char") {
-            // 2-, or 4-byte number, for DBR_INT, DBR_ENUM, and DBR_LONG
-            for (let count = 0; count < valueArray.length; count++) {
-                const offset = count * elementSize;
-                const elementRaw = valueArray[count];
-                let element = elementRaw;
-                if (typeof elementRaw === "number") {
-                    // round down
-                    element = Math.floor(elementRaw);
-                } else if (typeof elementRaw === "string") {
-                    // round down
-                    element = parseInt(elementRaw); // might be NaN
-                    // throws if failed to parse
-                    if (Number.isNaN(element) || !Number.isFinite(element)) {
-                        throw new Error(`Fail to parse ${elementRaw} to integer.`)
-                    }
-                } else {
-                    throw new Error(`Fail to parse ${value} to integer or array of integers.`)
-                }
-
-                // throws if the element is too large for the elementSize
-                payloadBuffer.writeIntBE(element, offset, elementSize);
-            }
-        } else if (valueType === "float" || valueType === "double") {
-            // each element is 4- or 8-byte number, for DBR_FLOAT
-            for (let count = 0; count < valueArray.length; count++) {
-                const offset = count * elementSize;
-                const elementRaw = valueArray[count];
-                let element = elementRaw;
-                if (typeof elementRaw === "number") {
-                    element = elementRaw;
-                } else if (typeof elementRaw === "string") {
-                    element = parseFloat(elementRaw);
-                    // throws if failed to parse
-                    if (Number.isNaN(element) || !Number.isFinite(element)) {
-                        throw new Error(`Fail to parse ${elementRaw} to integer.`)
-                    }
-                } else {
-                    throw new Error(`Fail to parse ${value} to integer or array of integers.`)
-                }
-                if (valueType === "float") {
-                    // it writes Infinity (0x7f800000) if the element overflows
-                    payloadBuffer.writeFloatBE(element, offset);
-                } else if (valueType === "double") {
-                    payloadBuffer.writeDoubleBE(element, offset);
-                }
-            }
-        } else if (valueType === "string") {
-            // each element is a 40-byte data chunk
-            // longer input will be cut off to 39 bytes
-            for (let count = 0; count < valueArray.length; count++) {
-                for (let count = 0; count < valueArray.length; count++) {
-                    const offset = count * elementSize;
-                    // convert the number to string literally according to its ASCII, e.g. 3.14 --> 0x33 0x2e 0x31 0x34
-                    // convert the string to string
-                    const elementRaw = valueArray[count];
-                    let element = "";
-                    if (typeof elementRaw === "number" || typeof elementRaw === "string") {
-                        element = `${elementRaw}`;
-                    } else {
-                        throw new Error(`Element type must be string | number | number[] | string[]`);
-                    }
-                    // Buffer.copy() does not throw an exception when the src is longer than destination
-                    // we simply truncate
-                    if (element.length > elementSize - 1) {
-                        element = element.slice(0, elementSize - 1);
-                    }
-                    Buffer.from(element).copy(payloadBuffer, offset);
-                }
-            }
-        } else {
-            throw new Error(`Wrong data`);
-        }
-
-        return payloadBuffer;
-    };
-
-    // ------------------ getters -------------------
-
-    public getBuffer = (): Buffer => {
-        return this.buffer;
-    };
-
-    /**
-     * Get the DBR type of the current Dbr object. 
-     * It is the result of the most recent CA_PROTO_READ_NOTIFY or CA_PROTO_EVENT_ADD
-     * 
-     * Note: it is different from the Channel.dbrType, which is the intrinsic DBR type
-     *       of the channel defined on IOC.
-     */
-    public getType = () => {
-        return this.type;
+        const { size } = dbrStructs[dbrType].value;
+        const buffer = Buffer.alloc(Math.ceil(size * values.length / 8) * 8);
+        const writeValue = Dbr.getValueWriter(dbrType, buffer);
+        values.forEach((element, index) => writeValue(element, index * size));
+        return buffer;
     }
 
     /**
-     * Get the value count of this Dbr object.
-     * It is the result of the most recent CA_PROTO_READ_NOTIFY or CA_PROTO_EVENT_ADD
-     * 
-     * Note: it is different from the Channel.valueCount, which is the intrinsic value count
-     *       of the channel defined on IOC.
+     * The functions of Buffer throw when a number is out of range.
      */
-    public getValueCount = () => {
-        return this.valueCount;
+    private static getValueWriter(dbrType: Channel_DBR_TYPES, buffer: Buffer): (value: number | string, offset: number) => void {
+        switch (dbrType) {
+            case Channel_DBR_TYPES.DBR_STRING:
+                // The buffer is filled with 0, and the last byte must stay 0. Buffer.write() does not write a part of a character.
+                return (value, offset) => buffer.write(`${value}`, offset, dbrStructs[dbrType].value.size - 1, "utf8");
+            case Channel_DBR_TYPES.DBR_SHORT:
+                return (value, offset) => buffer.writeInt16BE(toInteger(value), offset);
+            case Channel_DBR_TYPES.DBR_FLOAT:
+                // it writes Infinity (0x7f800000) if the element overflows
+                return (value, offset) => buffer.writeFloatBE(toNumber(value), offset);
+            case Channel_DBR_TYPES.DBR_ENUM:
+                return (value, offset) => buffer.writeUInt16BE(toInteger(value), offset);
+            case Channel_DBR_TYPES.DBR_CHAR:
+                return (value, offset) => {
+                    const integer = toInteger(value);
+                    if (integer < 0) {
+                        buffer.writeInt8(integer, offset);
+                    } else {
+                        buffer.writeUInt8(integer, offset);
+                    }
+                };
+            case Channel_DBR_TYPES.DBR_LONG:
+                return (value, offset) => buffer.writeInt32BE(toInteger(value), offset);
+            default:
+                return (value, offset) => buffer.writeDoubleBE(toNumber(value), offset);
+        }
     }
 
     /**
      * Get the meta data of this Dbr object.
      * 
-     * @returns {Partial<type_dbr_meta_all>} hard copy of the meta data in Dbr object
+     * @returns {type_dbr_meta} hard copy of the meta data in Dbr object
      */
-    public getMeta = (): Partial<type_dbr_meta_all> => {
-        return JSON.parse(JSON.stringify(this.meta));
+    getMeta(): type_dbr_meta {
+        const { strings } = this.meta;
+        return strings === undefined ? { ...this.meta } : { ...this.meta, strings: [...strings] };
     }
 
     /**
@@ -379,25 +239,7 @@ export class Dbr {
      * 
      * @returns {type_dbr_value} hard copy of the value in Dbr object
      */
-    public getValue = (): type_dbr_value => {
-        if (Array.isArray(this.value)) {
-            return JSON.parse(JSON.stringify(this.value))
-        } else {
-            return this.value;
-        }
-    }
-
-    /**
-     * Set the value count for this Dbr object.
-     */
-    public setValueCount = (newCount: number) => {
-        this.valueCount = newCount;
-    }
-
-    /**
-     * Set the DBR type for this Dbr object.
-     */
-    public setType = (newType: Channel_DBR_TYPES) => {
-        this.type = newType;
+    getValue(): type_dbr_value {
+        return Array.isArray(this.value) ? this.value.slice() : this.value;
     }
 }

@@ -1,5 +1,5 @@
 
-import { generateCAHeader, getStringPaddedSize, GlobalMethods, ipInt2String, ipString2Int, isIPaddr, splitCaMessage, splitPvaMessage } from "../Global/GlobalMethods";
+import { generateCAHeader, GlobalMethods, ipInt2String, ipString2Int, isIPaddr, splitCaMessage, splitPvaMessage } from "../Global/GlobalMethods";
 
 
 describe("GlobalMethods", () => {
@@ -29,9 +29,6 @@ describe("GlobalMethods", () => {
             expect(ipStr).toBe("3.4.5.6");
         })
 
-        it("getStringPaddedSize", () => {
-            expect(getStringPaddedSize("ABC")).toBe(8)
-        })
     })
 
     describe("split regular size messages", () => {

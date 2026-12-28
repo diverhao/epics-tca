@@ -1,154 +1,137 @@
-# TypeScript Realization of EPICS Channel Access Client Liberary
+# epics-tca
 
-- [TypeScript Realization of EPICS Channel Access Client Liberary](#typescript-realization-of-epics-channel-access-client-liberary)
-  - [About](#about)
-  - [Install](#install)
-  - [Usage of Channel Access](#usage-of-channel-access)
-    - [Get](#get)
-    - [Put](#put)
-    - [Monitor](#monitor)
-  - [Usage of PV Access](#usage-of-pv-access)
-  - [Performance](#performance)
+An [EPICS](https://epics-controls.org/) client for Channel Access (CA) and PV Access (PVA), written in TypeScript. It speaks both protocols itself, so EPICS does not have to be installed. It runs in [Node.js](https://nodejs.org/) 22 or later and in the main process of Electron.
 
-
-## About
-
-This is the TypeScript version [EPICS](https://epics-controls.org/) [Channale Acceess](https://epics.anl.gov/base/R3-14/12-docs/CAref.html) (CA) client library. It provides a TypeScript/JavaScript interface for an EPICS CA client communicating with CA servers.
-
-This library complies the [CA protocol specifications](https://epics.anl.gov/base/R3-16/0-docs/CAproto/index.html). 
+- [Install](#install)
+- [Channel Access](#channel-access)
+- [PV Access](#pv-access)
+- [Settings](#settings)
+- [Good to know](#good-to-know)
+- [Changes from version 1](#changes-from-version-1)
+- [Development](#development)
 
 ## Install
 
-In your TypeScript/JavaScript project, run
-
-```bash
+```sh
 npm install epics-tca
 ```
 
+TypeScript projects also need `@types/node`.
 
-## Usage of Channel Access
+## Channel Access
 
-### Get
+### Read a value
 
-Create a `.ts` file (e.g. `simpleGet.ts`) with following contents:
+```js
+const { Context } = require("epics-tca");
 
-```typescript
-import { Context } from "epics-tca";
-async function simpleGet(name: string) {
-    let channel = await context.createChannel(name);
-    return await channel?.get();
+async function main() {
+    const context = new Context();
+    await context.initialize();
+    const channel = await context.createChannel("SYS:TEMP", "ca", 3);
+    const data = await channel?.get();
+    console.log("SYS:TEMP is", data?.value);
+    context.destroyHard();
 }
+main();
+```
 
-let context = new Context();
-context.initialize().then(() => {
-    simpleGet("FE:Scope_1:RMS2").then((data: any) => {
-        console.log("FE:Scope_1:RMS2", data.data);
+`get()` reads the value alone. For more, give the type that you want, for example the value with alarm and time stamp:
+
+```js
+const { Channel_DBR_TYPES } = require("epics-tca");
+const data = await channel.get(1, Channel_DBR_TYPES.DBR_TIME_DOUBLE);
+// { value: 21.5, status: 0, severity: 0, secondsSinceEpoch: ..., nanoSeconds: ... }
+```
+
+`secondsSinceEpoch` counts from 1 January 1990, as in EPICS: `new Date((data.secondsSinceEpoch + 631152000) * 1000)`. The time stamps of PV Access count from 1970.
+
+### Write a value
+
+```js
+await channel.put(9527);
+```
+
+With `await channel.put(9527, 5, true)` the call waits up to 5 seconds until the server has processed the record. The result is then the status code of the server, 1 for success, or `undefined` if there was no answer or the value does not fit. A text is cut after 39 bytes.
+
+### Follow a value
+
+```js
+const monitor = await channel.createMonitor(undefined, monitor => {
+    const { value, severity } = monitor.getChannel().getDbrData();
+    console.log("new value", value, "severity", severity);
+});
+// later
+monitor.destroyHard();
+```
+
+## PV Access
+
+```js
+const { Context } = require("epics-tca");
+
+async function main() {
+    const context = new Context();
+    await context.initialize();
+    const channel = await context.createChannel("SYS:TEMP", "pva", 3);
+
+    // the complete structure, or only one field of it (the IOCs of EPICS base still send all of it)
+    const all = await channel?.getPva(1);
+    console.log("SYS:TEMP is", all?.value, "severity", all?.alarm?.severity);
+    const part = await channel?.getPva(1, "alarm");
+    console.log("the alarm alone", part);
+
+    // write to the field "value"
+    await channel?.putPva("value", [9527], 1);
+
+    // follow all changes. An update only has the fields that have changed.
+    const monitor = await channel?.createMonitorPva(1, "", monitor => {
+        console.log("update", monitor.getPvaData());
+    });
+    setTimeout(() => {
+        monitor?.destroyHard();
         context.destroyHard();
-    });
-});
-```
-
-Run the transpiled `simpleGet.js` file, you will get the following result:
-
-```
-$ node simpleGet.js 
-FE:Scope_1:RMS2 [ 2.2934632737106067 ]
-```
-
-### Put
-
-
-Create a `.ts` file (e.g. `simplePut.ts`) with following contents:
-
-```typescript
-import { Context } from "epics-tca";
-async function simplePut(name: string, value: number) {
-    let channel = await context.createChannel(name);
-    const value0 = await channel?.get();
-    console.log("Before:", name, value0?.data);
-    await channel?.put([value]);
-    return await channel?.get();
+    }, 1000);
 }
-
-let context = new Context();
-context.initialize().then(() => {
-    simplePut("val1", 9527).then((data: any) => {
-        console.log("After: ", "val1", data.data);
-        context.terminate();
-    });
-});
+main();
 ```
 
+If the server leaves out updates because the client is too slow, `monitor.getOverrunType()` has the fields concerned. Servers of EPICS 7 tell this, servers made with PVXS do not.
 
-Run the transpiled `simplePut.js` file, you will get the following result:
+64-bit integers are `bigint`.
 
-```
-$ node simplePut.js 
-Before: val1 [ 2 ]
-After:  val1 [ 9527 ]
-```
+## Settings
 
+The usual EPICS environment variables are read, such as `EPICS_CA_ADDR_LIST`, `EPICS_CA_AUTO_ADDR_LIST`, `EPICS_CA_SERVER_PORT`, `EPICS_PVA_ADDR_LIST` and `EPICS_PVA_BROADCAST_PORT`. The ones given to the context come first:
 
-### Monitor
-
-Create a `.ts` file (e.g. `simpleMonitor.ts`) with following contents:
-
-```typescript
-import { Context } from "epics-tca";
-
-async function tcaMonitor(name: string) {
-    let channel = await context.createChannel(name);
-    let monitor = await channel?.createMonitor(monitorListener);
-    await monitor?.subscribe();
-}
-function monitorListener(monitor: ChannelMonitor) {
-    console.log(monitor.name, ":", monitor.data.data);
-}
-
-let context = new Context();
-context.initialize().then(() => {
-    tcaMonitor("FE:Scope_1:RMS2");
-});
-setTimeout(() => {
-    console.log("Terminate program");
-    context.terminate();
-}, 5 * 1000)
+```js
+const context = new Context({ EPICS_CA_ADDR_LIST: "10.0.0.5 10.0.0.6", EPICS_CA_AUTO_ADDR_LIST: "NO" });
 ```
 
-Run the transpiled `simpleMonitor.js` file, you will get the following result:
+`context.getEnvInstance().getEnv()` returns the values in use. Name servers (`EPICS_CA_NAME_SERVERS`, `EPICS_PVA_NAME_SERVERS`) are not supported yet.
 
+## Good to know
+
+- **All times are in seconds.**
+- **A channel that is not found is searched on and on.** Without the third argument, `createChannel()` waits until it is found. With it, the result is `undefined` after that time.
+- **Lost connections come back by themselves,** and the monitors with them.
+- **Nothing is thrown when a server fails.** `get()`, `getPva()` and `createMonitorPva()` then return `undefined`, and `putPva()` returns a status. `createMonitor()` returns its monitor all the same, and this goes on waiting for the server. `monitor.getState()` is `ChannelMonitor_STATES.SUBSCRIBED` once there is a value.
+- **`context.destroyHard()` ends everything.** Without it the program goes on running.
+- **CA repeater:** if there is none on the computer, the library starts one. The program `caRepeater` of an EPICS installation goes on after your program has ended, as with other CA clients.
+
+## Changes from version 1
+
+Version 2 comes from the display manager [TDM](https://github.com/diverhao/tdm), where the library was reviewed and tested for a long time. It has many repairs, and about 40 % less code. See [CHANGELOG.md](CHANGELOG.md) for the list, and for the functions that are gone.
+
+## Development
+
+```sh
+npm ci
+npm test
 ```
-$ node simpleMonitor.js
-FE:Scope_1:RMS2 : [ 2.296598922566252 ]
-FE:Scope_1:RMS2 : [ 2.2929398313489786 ]
-FE:Scope_1:RMS2 : [ 2.299754072515923 ]
-FE:Scope_1:RMS2 : [ 2.298171626156998 ]
-Terminate program
-```
 
-## Usage of PV Access
+`npm test` compiles the library and runs all tests. They use small servers on the same computer, no IOC is needed. `npm run compile` writes to `lib/`.
 
+## License
 
-## Performance
-
-Benefited from the asynchronous and event driven design of `Node.js`, the `EPICS TCA` can create EPICS channels efficiently. Below is the time used to create a batch of channels:
-
-|Number of PVs| Time [seconds] |
-|------|-------------|
-|1000 |0.104 |
-|2000 | 0.184 |
-|5000 | 0.334 |
-|10000 | 0.603 |
-|15000 | 0.728 |
-|20000 | 0.923 |
-|25000 | 1.318 |
-|30000 | 1.553 |
-|35000 | 2.032 |
-|40000 | 2.432 |
-|45000 | 2.748 |
-|50000 | 3.082 |
-|60000 | 3.727 |
-|80000 | 5.583 |
-|100000 | 9.095 |
-
-Each channel updates once every second. During the test, after the channels are created, the test program monitors the updates. For 100000 channels, the memory usage is about 450 MB when they are monitored, and the CPU usage is about 50% on a 2.3 GHz Intel Core i9-9880H processor with MacOS 12.4.
+ISC

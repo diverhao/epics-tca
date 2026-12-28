@@ -1,9 +1,6 @@
-import { GlobalMethods } from "../Global/GlobalMethods";
-import { TCPTransport } from "../TCPTransport/TCPTransport";
-import { type_typeIndex, checkType, SIZE_TYPE } from "./PvaData_typeEncoding";
-import { readInt16, readInt32, readInt64, readUInt16, readUInt32, readUInt64, readUInt8 } from "./PvaMethods";
-import { ENDIAN } from "./PvaMethods"
-import { PvRequest } from "./PvRequest";
+import type { TCPTransport } from "../TCPTransport/TCPTransport";
+import { type_typeIndex, checkType } from "./PvaData_typeEncoding";
+import { ENDIAN, readInt16, readInt32, readSize, readString, readUInt8, setField } from "./PvaMethods";
 
 
 // ---------------------- offset of decoding -----------------------
@@ -31,93 +28,52 @@ export const getDecodingTypeNewOffset = () => {
  * value: a PVA type. It is an object 
  */
 let typesRegistry: Record<string, any> = {};
+let isTypeMissing = false;
 export const setPvaTypesRegistry = (tcpTransport: TCPTransport) => {
     typesRegistry = tcpTransport.getPvaTypesRegistry();
+    isTypeMissing = false;
 }
 
-// --------------------------- decode size  -------------------------
+/**
+ * If the server has referred to a type that is not in the registry, since setPvaTypesRegistry() was called.
+ *
+ * The definition was in a message that could not be read, e.g. in the last update of a subscription that was closed already.
+ * The server does not send it again on this connection.
+ */
+export const isPvaTypeMissing = () => isTypeMissing;
+
+// ----------------------- decode size and string --------------------
 
 /**
- * Obtain a size from Buffer.
- * 
- * It is internally used for type decoding. It updates the decodingNewOffset variable.
- * 
- * It is exactly the same as the decodeSize function in DataDecoder. 
- * It is redefined because it needs to modify the decodingNewOffset varaible in this file.
+ * Read a size and move the decodingNewOffset behind it.
  */
-export const decodeSizeB = (buffer: Buffer, offset: number, endian: ENDIAN, sizeType: SIZE_TYPE | undefined): number | bigint => {
-
-    if (sizeType === SIZE_TYPE.unsigned_short) {
-        const size = readUInt16(buffer, offset, endian);
-        decodingNewOffset = offset + 2;
-        return size;
-    } else { // undefined or SIZE_TYPE.size
-
-        const byte1: number = readUInt8(buffer, offset, endian);
-        if (byte1 < 0xff) {
-            // [0, 255)
-            decodingNewOffset = offset + 1;
-            return byte1;
-        } else if (byte1 === 0xff) {
-            // >= 255
-            const byte2to5 = readUInt32(buffer, offset + 1, endian);
-            console.log("byte2to5", byte2to5)
-            if (byte2to5 >= 0xff && byte2to5 < 0x7fffffff) { // >=255 and < 2^31 -1
-                decodingNewOffset = offset + 5;
-                return byte2to5;
-            } else if (byte2to5 === 0x7fffffff) {
-                // >= 2^31  -1 && < 2^64 - 1
-                const byte6to13 = readUInt64(buffer, offset + 5, endian);
-                if (byte6to13 >= 0x7fffffff && byte6to13 < 0x7fffffffffffffffn) {
-                    decodingNewOffset = offset + 13;
-                    return byte6to13;
-                } else {
-                    throw new Error("");
-                }
-            } else {
-                throw new Error("");
-            }
-        } else {
-            // we should not have this case
-            throw new Error("");
-        }
-
-    }
+const decodeSize = (buffer: Buffer, offset: number, endian: ENDIAN): number => {
+    const { size, nextOffset } = readSize(buffer, offset, endian, undefined);
+    decodingNewOffset = nextOffset;
+    return size;
 };
 
-const decodeSize = decodeSizeB;
-
 /**
- * Obtain a string from Buffer. It is primarily to read the field names.
- * 
- * Internally used for type decoding. 
- * 
- * Technically it is the same as decodeData({typeIndex: "0x60"}). But it updates the decodingNewOffset variable.
+ * Read the name of a type or a field and move the decodingNewOffset behind it.
  */
-export const decodeString = (buffer: Buffer, offset: number, endian: ENDIAN) => {
-    // number of characters (encoded as size) + characters (no ending 0x0)
-    const size = decodeSize(buffer, offset, endian, undefined);
-
-    // size could be bigint, but I don't think a string size can exceed 2^31
-    const str = buffer.toString("utf-8", decodingNewOffset, decodingNewOffset + Number(size));
-    decodingNewOffset = decodingNewOffset + Number(size);
-    return str;
+const decodeString = (buffer: Buffer, offset: number, endian: ENDIAN): string => {
+    const { text, nextOffset } = readString(buffer, offset, endian, undefined);
+    decodingNewOffset = nextOffset;
+    return text;
 }
 
 // ---------------------- reduce struct type ------------------------
 
-let reduceStructTypeWithBitSetsCount = -1;
-
-const countFieldsInStructType = (type: Record<string, any>) => {
-    let count = 0; // does not count itself, only count fields and sub-fields
-
-    const fields = type["fields"];
-    if (typeof fields === "object") {
-        for (let field of Object.values(fields)) {
-            count = count + 1;
-            if ((field as any)["typeIndex"] === "0x80") {
-                count = count + countFieldsInStructType(field as any);
-            }
+/**
+ * Obtain the number of bits that a field takes in a BitSets: one for the field itself, and in a
+ * structure one for each of its fields and sub-fields. The members of a union, and of the elements
+ * of a structure or union array, do not have their own bits.
+ */
+export const countBits = (type: Record<string, any>): number => {
+    let count = 1;
+    if (type["typeIndex"] === "0x80") {
+        for (const fieldType of Object.values<Record<string, any>>(type["fields"])) {
+            count = count + countBits(fieldType);
         }
     }
     return count;
@@ -125,135 +81,44 @@ const countFieldsInStructType = (type: Record<string, any>) => {
 
 /**
  * Reduce the type based on a BitSets array. Only the fields appear in the BitSets array
- * are kept. 
+ * are kept. If a structure appears in the BitSets array, all its fields are kept.
  * 
- * @param {Record<string, any>} typeRaw The input type, it must be a struct scalar
+ * @param {Record<string, any>} type The input type, it must be a struct scalar
  * 
  * @param {number[]} bitSets The BitSets array
  * 
- * @param {boolean} isTopLevelStruct Is this struct the top-level data type? 
- *                                   The user should always set it to true.
+ * @returns {any} The reduced type. The input type is not modified. The fields that are completely
+ *                kept are the same objects in both types.
  * 
- * @returns {any} The reduced type. The type is a hard copy of the input type.
- * 
- * @throws when the input is wrong, or there is any error during the reduction
+ * @throws when the input type is not a struct scalar
  */
-export const reduceStructTypeWithBitSets = (typeRaw: Record<string, any>, bitSetsRaw: number[], isTopLevelStruct: boolean) => {
-    let type = typeRaw;
-
-    const bitSets = bitSetsRaw.sort();
-
-    if (isTopLevelStruct) {
-        // input type must be struct scalar
-        if (type["typeIndex"] !== "0x80") {
-            throw new Error("");
-        }
-        // if the input type is not a valid type, throw an exception
-        checkType(typeRaw);
-        reduceStructTypeWithBitSetsCount = 0;
-        // make a hard copy
-        type = JSON.parse(JSON.stringify(typeRaw));
-    } else {
-        reduceStructTypeWithBitSetsCount++;
+export const reduceStructTypeWithBitSets = (type: Record<string, any>, bitSets: number[]): Record<string, any> => {
+    if (type?.["typeIndex"] !== "0x80") {
+        throw new Error(`Only a structure type can be reduced, got type ${type?.["typeIndex"]}`);
     }
+    const bits = new Set(bitSets);
+    // bit 0 is the whole structure
+    return bits.has(0) ? type : { ...type, fields: reduceFields(type["fields"], bits, 1) };
+}
 
-    if (type["typeIndex"] === "0x80") {
-        if (bitSets.includes(reduceStructTypeWithBitSetsCount)) {
-            // fast forward reduceStructTypeWithBitSetsCount
-            reduceStructTypeWithBitSetsCount = reduceStructTypeWithBitSetsCount + countFieldsInStructType(type);
-            return type;
-        } else {
-            if (isTopLevelStruct === false) {
-                type["canBeDeleted"] = true;
+/**
+ * @param {number} firstBit The bit of the first field
+ */
+const reduceFields = (fields: Record<string, any>, bits: Set<number>, firstBit: number) => {
+    const result: Record<string, any> = {};
+    let bit = firstBit;
+    for (const [fieldName, fieldType] of Object.entries(fields)) {
+        if (bits.has(bit)) {
+            setField(result, fieldName, fieldType);
+        } else if (fieldType["typeIndex"] === "0x80") {
+            const subFields = reduceFields(fieldType["fields"], bits, bit + 1);
+            if (Object.keys(subFields).length > 0) {
+                setField(result, fieldName, { ...fieldType, fields: subFields });
             }
         }
+        bit = bit + countBits(fieldType);
     }
-
-    const fields = type["fields"]
-    const fieldNames = Object.keys(fields);
-    for (let fieldName of fieldNames) {
-        const fieldType = fields[fieldName];
-        const fieldTypeIndex = fieldType["typeIndex"];
-        if (
-            fieldTypeIndex === "0x8a" ||
-            fieldTypeIndex === "0x89" ||
-            fieldTypeIndex === "0x88" ||
-            fieldTypeIndex === "0x82" ||
-            fieldTypeIndex === "0x81" ||
-            fieldTypeIndex === "0x83" ||
-            fieldTypeIndex === "0x78" ||
-            fieldTypeIndex === "0x70" ||
-            fieldTypeIndex === "0x68" ||
-            fieldTypeIndex === "0x60" ||
-            fieldTypeIndex === "0x5b" ||
-            fieldTypeIndex === "0x5a" ||
-            fieldTypeIndex === "0x53" ||
-            fieldTypeIndex === "0x52" ||
-            fieldTypeIndex === "0x4b" ||
-            fieldTypeIndex === "0x4a" ||
-            fieldTypeIndex === "0x43" ||
-            fieldTypeIndex === "0x42" ||
-            fieldTypeIndex === "0x3f" ||
-            fieldTypeIndex === "0x3e" ||
-            fieldTypeIndex === "0x3d" ||
-            fieldTypeIndex === "0x3c" ||
-            fieldTypeIndex === "0x3b" ||
-            fieldTypeIndex === "0x3a" ||
-            fieldTypeIndex === "0x39" ||
-            fieldTypeIndex === "0x38" ||
-            fieldTypeIndex === "0x37" ||
-            fieldTypeIndex === "0x36" ||
-            fieldTypeIndex === "0x35" ||
-            fieldTypeIndex === "0x34" ||
-            fieldTypeIndex === "0x33" ||
-            fieldTypeIndex === "0x32" ||
-            fieldTypeIndex === "0x31" ||
-            fieldTypeIndex === "0x30" ||
-            fieldTypeIndex === "0x2f" ||
-            fieldTypeIndex === "0x2e" ||
-            fieldTypeIndex === "0x2d" ||
-            fieldTypeIndex === "0x2c" ||
-            fieldTypeIndex === "0x2b" ||
-            fieldTypeIndex === "0x2a" ||
-            fieldTypeIndex === "0x29" ||
-            fieldTypeIndex === "0x28" ||
-            fieldTypeIndex === "0x27" ||
-            fieldTypeIndex === "0x26" ||
-            fieldTypeIndex === "0x25" ||
-            fieldTypeIndex === "0x24" ||
-            fieldTypeIndex === "0x23" ||
-            fieldTypeIndex === "0x22" ||
-            fieldTypeIndex === "0x21" ||
-            fieldTypeIndex === "0x20" ||
-            fieldTypeIndex === "0x18" ||
-            fieldTypeIndex === "0x10" ||
-            fieldTypeIndex === "0x8" ||
-            fieldTypeIndex === "0x0"
-        ) {
-            reduceStructTypeWithBitSetsCount = reduceStructTypeWithBitSetsCount + 1;
-            if (!bitSets.includes(reduceStructTypeWithBitSetsCount)) {
-                delete fields[fieldName];
-            }
-        } else if (
-            fieldTypeIndex === "0x80"
-        ) {
-            const structType = reduceStructTypeWithBitSets(fieldType, bitSets, false);
-            if (structType["shouldBeDeleted"] === true) {
-                delete fields[fieldName];
-            }
-        } else {
-        }
-    }
-
-    if (type["typeIndex"] === "0x80") {
-        if (type["canBeDeleted"] === true && Object.keys(type["fields"]).length === 0 && isTopLevelStruct === false) {
-            type["shouldBeDeleted"] = true;
-        }
-        delete type["canBeDeleted"];
-    }
-
-    return type;
-
+    return result;
 }
 
 
@@ -269,6 +134,7 @@ export const reduceStructTypeWithBitSets = (typeRaw: Record<string, any>, bitSet
  * 
  * @returns {any} The object that represents a type. It should look like {typeIndex: "0x80", name: "NTScalar", fields: {...}}
  *                or simply {typeIndex: "0x43"}
+ *                If the provided Buffer is a NULL_TYPE_CODE (0xff), an empty object is returned.
  *                If the provided Buffer is an ONLY_ID_TYPE_CODE (0xfe), this method will find the corresponding type according
  *                to the provided ID and return it.
  *                If the provide Buffer is an FULL_WITH_ID_TYPE_CODE (0xfd), this method will register this type with the provided
@@ -277,8 +143,6 @@ export const reduceStructTypeWithBitSets = (typeRaw: Record<string, any>, bitSet
  * @throws if the decoding fails.
  *         There are variety of reason that the decoding could fail. For example, the Buffer is incorrectly encoded,
  *         the offset is wrong.
- * 
- * todo: how to handle NULL_TYPE_CODE (0xff) and FULL_TAGGED_ID_TYPE_CODE (0xfc)
  */
 export const decodeType = (
     buffer: Buffer,
@@ -291,7 +155,7 @@ export const decodeType = (
 
     const firstByte = readUInt8(buffer, offset, endian);
     if (firstByte === 0xff) {
-        // nothing happens
+        decodingNewOffset = offset + 1;
         return {};
     } else if (firstByte === 0xfe) {
         // 0xfe + ID (encoded as signed short)
@@ -302,7 +166,8 @@ export const decodeType = (
         const idStr = id.toString();
         const result = typesRegistry[idStr];
         if (result === undefined) {
-            throw new Error(`"Failed to decode the type with 0xFE type ${id}`);
+            isTypeMissing = true;
+            throw new Error(`Failed to decode the type with ID ${id}: the server has not sent this type`);
         } else {
             // update newOffset: offset + 0xfe (1 byte) + ID length (2 bytes)
             // the purpose of newOffset is only for the next field, it is ok to change it anytime
@@ -310,7 +175,7 @@ export const decodeType = (
             return result;
         }
     } else if (firstByte === 0xfd) {
-        // 0xfe + ID (encoded as signed short) + FieldDesc
+        // 0xfd + ID (encoded as signed short) + FieldDesc
         decodingNewOffset = decodingNewOffset + 1
         const id = readInt16(buffer, decodingNewOffset, endian);
         result["id"] = id;
@@ -330,20 +195,12 @@ export const decodeType = (
     const typeIndexStr = "0x" + readUInt8(buffer, decodingNewOffset, endian).toString(16) as type_typeIndex;
     const typeDecoder = TypeDecoder[typeIndexStr];
 
-    if (typeDecoder !== undefined) {
-        try {
-            // newOffset is the type index, 0xXX's location
-            // ...result must in the front to let typeIndex get overridden
-            // the reutrn type of typeDecoder(buffer, decodingNewOffset, endian) is guarded by functions' return type in TypeDecoders
-            result = { ...result, ...typeDecoder(buffer, decodingNewOffset, endian) };
-        } catch (e) {
-            GlobalMethods.errorLog(`Failed to decode type from buffer`, buffer);
-            throw e;
-        }
-    } else {
-        GlobalMethods.errorLog(`Failed to decode type from buffer`, buffer);
-        throw new Error(`Failed to find decoder function for type index ${typeIndexStr}. Quit decoding.`);
+    if (typeDecoder === undefined) {
+        throw new Error(`Failed to find decoder function for type index ${typeIndexStr} at offset ${decodingNewOffset}. Quit decoding.`);
     }
+    // decodingNewOffset is the type index, 0xXX's location
+    // ...result must in the front to let typeIndex get overridden
+    result = { ...result, ...typeDecoder(buffer, decodingNewOffset, endian) };
 
     // add to type registry if it is a newly arrived type with ID
     if ((firstByte === 0xfd || firstByte === 0xfc) && result["id"] !== undefined) {
@@ -357,7 +214,57 @@ export const decodeType = (
     return result;
 }
 
-const TypeDecoder = {
+/**
+ * Decode the type of the elements of a structure or union array
+ */
+const decodeElementType = (buffer: Buffer, offset: number, endian: ENDIAN, elementTypeIndex: "0x80" | "0x81") => {
+    // the element type may have its own id or tag. It may also be an object in the type registry, do not modify it
+    const { id, tag, typeIndex, ...elementType } = decodeType(buffer, offset, endian);
+    if (typeIndex !== elementTypeIndex) {
+        throw new Error(`The element type of an array must be ${elementTypeIndex}, got ${typeIndex}`);
+    }
+    if (id !== undefined) {
+        elementType["elementId"] = id;
+    }
+    if (tag !== undefined) {
+        elementType["elementTag"] = tag;
+    }
+    return elementType;
+}
+
+/**
+ * Decode the part of a structure or union type after its type index. It is composed of 
+ * 
+ *  - name of this type (encoded as a variable size string "0x60", may be 0-length)
+ *  - number of fields (encodeds as a size)
+ *  - 0th field name (encoded as a varaible size string)
+ *  - 0th field type (starting from type index "0xXX")
+ *  - 1st field name
+ *  - 1st field type
+ *  - ...
+ */
+const decodeNameAndFields = (buffer: Buffer, offset: number, endian: ENDIAN) => {
+    const name = decodeString(buffer, offset, endian);
+    const numFields = decodeSize(buffer, decodingNewOffset, endian);
+
+    const fields: Record<string, any> = {};
+    for (let ii = 0; ii < numFields; ii++) {
+        const fieldName = decodeString(buffer, decodingNewOffset, endian);
+        const fieldType = decodeType(buffer, decodingNewOffset, endian);
+        if (Object.keys(fieldType).length === 0) {
+            throw new Error(`Field ${fieldName} of type ${name} has no type`);
+        }
+        if (Object.hasOwn(fields, fieldName)) {
+            throw new Error(`Type ${name} has the field ${fieldName} twice`);
+        }
+        setField(fields, fieldName, fieldType);
+    }
+    return { name: name, fields: fields };
+}
+
+type type_typeDecoder = (buffer: Buffer, offset: number, endian: ENDIAN) => Record<string, any>;
+
+const TypeDecoder: Partial<Record<type_typeIndex, type_typeDecoder>> = {
 
     // complex_variableSizeArray_variantUnion 
     "0x8a": (buffer: Buffer, offset: number, endian: ENDIAN) => {
@@ -369,108 +276,16 @@ const TypeDecoder = {
 
     // complex_variableSizeArray_union 
     "0x89": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset + 1;
-
-        // the type of elementType is guarded by the below if (elementType["typeIndex"] !== "0x81") {
-        const elementType = decodeType(buffer, decodingNewOffset, endian);
-
-        if (elementType["typeIndex"] !== "0x81") {
-            throw new Error(`Error decoding type 0x89`);
-        }
-
-        // the element type may have its own id or tag
-        if (elementType["id"] !== undefined) {
-            elementType["elementId"] = elementType["id"];
-        }
-        if (elementType["tag"] !== undefined) {
-            elementType["elementTag"] = elementType["tag"];
-        }
-        delete elementType["id"];
-        delete elementType["tag"];
-
         return {
-            ...elementType,
+            ...decodeElementType(buffer, offset + 1, endian, "0x81"),
             typeIndex: "0x89",
-        };
-    },
-
-    // complex_variableSizeArray_union_no_null
-    "0x89a": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset + 1;
-
-        // the type of elementType is guarded by the below if (elementType["typeIndex"] !== "0x81") {
-        const elementType = decodeType(buffer, decodingNewOffset, endian);
-
-        if (elementType["typeIndex"] !== "0x81") {
-            throw new Error(`Error decoding type 0x89a`);
-        }
-
-        // the element type may have its own id or tag
-        if (elementType["id"] !== undefined) {
-            elementType["elementId"] = elementType["id"];
-        }
-        if (elementType["tag"] !== undefined) {
-            elementType["elementTag"] = elementType["tag"];
-        }
-        delete elementType["id"];
-        delete elementType["tag"];
-
-        return {
-            ...elementType,
-            typeIndex: "0x89a",
-        };
-    },
-
-    // complex_variableSizeArray_structure 
-    "0x88a": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset + 1;
-
-        // the type of elementType is guarded by the below if (elementType["typeIndex"] !== "0x80") {
-        const elementType = decodeType(buffer, decodingNewOffset, endian);
-
-        if (elementType["typeIndex"] !== "0x80") {
-            throw new Error(`Error decoding type 0x88a`);
-        }
-
-        // the element type may have its own id or tag
-        if (elementType["id"] !== undefined) {
-            elementType["elementId"] = elementType["id"];
-        }
-        if (elementType["tag"] !== undefined) {
-            elementType["elementTag"] = elementType["tag"];
-        }
-        delete elementType["id"];
-        delete elementType["tag"];
-
-        return {
-            ...elementType,
-            typeIndex: "0x88a",
         };
     },
 
     // complex_variableSizeArray_structure 
     "0x88": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset + 1;
-
-        // the type of elementType is guarded by the below if (elementType["typeIndex"] !== "0x80") {
-        const elementType = decodeType(buffer, decodingNewOffset, endian);
-
-        if (elementType["typeIndex"] !== "0x80") {
-            throw new Error(`Error decoding type 0x88`);
-        }
-
-        // the element type may have its own id or tag
-        if (elementType["id"] !== undefined) {
-            elementType["elementId"] = elementType["id"];
-        }
-        if (elementType["tag"] !== undefined) {
-            elementType["elementTag"] = elementType["tag"];
-        }
-        delete elementType["id"];
-        delete elementType["tag"];
-
         return {
-            ...elementType,
+            ...decodeElementType(buffer, offset + 1, endian, "0x80"),
             typeIndex: "0x88",
         };
     },
@@ -478,7 +293,7 @@ const TypeDecoder = {
     // complex_scalar_boundedString 
     "0x83": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x83",
             size: size,
@@ -494,104 +309,25 @@ const TypeDecoder = {
     },
 
     // complex_scalar_union 
-    /**
-     * Decoder for type union. It is same as decoding a struct type, except the type index is different.
-     * 
-     * The buffer is composed of 
-     * 
-     *  - "0x81" (type index for union)
-     *  - name of this union type (encoded as a variable size string "0x60", may be 0-length)
-     *  - number of fields (encodeds as a size)
-     *  - 0th field name (encoded as a varaible size string)
-     *  - 0th field type (starting from type index "0xXX")
-     *  - 1st field name
-     *  - 1st field type
-     *  - ...
-     */
     "0x81": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        // skip "0x81"
-        decodingNewOffset = offset + 1;
-
-        // name of the union type, read a variable size string ("0x60")
-        const name = decodeString(buffer, decodingNewOffset, endian);
-
-        // number of fields, read a size
-        const numFields = decodeSize(buffer, decodingNewOffset, endian, undefined);
-
-        const fields: Record<string, any> = {};
-
-        // decode each "Field": "field name" + "FieldDesc"
-        for (let ii = 0; ii < numFields; ii++) {
-
-            const fieldName = decodeString(buffer, decodingNewOffset, endian);
-
-            // field type "FieldDesc", a type
-            // the type of field is guarded by the below if (Object.keys(field).length > 0)
-            const field = decodeType(buffer, decodingNewOffset, endian);
-
-            if (Object.keys(field).length > 0) {
-                fields[fieldName] = field;
-            }
-        }
         return {
             typeIndex: "0x81",
-            name: name,
-            fields: fields,
+            ...decodeNameAndFields(buffer, offset + 1, endian),
         };
     },
 
     // complex_scalar_structure 
-    /**
-     * Decoder for type struct. It is same as decoding a union type, except the type index is different.
-     * 
-     * The buffer is composed of 
-     * 
-     *  - "0x80" (type index for struct)
-     *  - name of this struct type (encoded as a variable size string "0x60", may be 0-length)
-     *  - number of fields (encodeds as a size)
-     *  - 0th field name (encoded as a varaible size string)
-     *  - 0th field type (starting from type index "0xXX")
-     *  - 1st field name
-     *  - 1st field type
-     *  - ...
-     */
     "0x80": (buffer: Buffer, offset: number, endian: ENDIAN) => {
-        // skip "0x80"
-        decodingNewOffset = offset + 1;
-
-        // name of the struct type, read a variable size string ("0x60")
-        const name = decodeString(buffer, decodingNewOffset, endian);
-
-        // number of fields, read a size
-        const numFields = decodeSize(buffer, decodingNewOffset, endian, undefined);
-
-        const fields: Record<string, any> = {};
-
-        // decode each "Field": "field name" + "FieldDesc"
-        for (let ii = 0; ii < numFields; ii++) {
-
-            const fieldName = decodeString(buffer, decodingNewOffset, endian);
-
-            // field type "FieldDesc", a type
-            // the type of field is guarded by the below if (Object.keys(field).length > 0)
-            const field = decodeType(buffer, decodingNewOffset, endian);
-
-            if (Object.keys(field).length > 0) {
-                fields[fieldName] = field;
-            }
-        }
         return {
             typeIndex: "0x80",
-            name: name,
-            fields: fields,
+            ...decodeNameAndFields(buffer, offset + 1, endian),
         };
     },
 
     // string_fixedSizeArray 
     "0x78": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x78",
             size: size,
@@ -601,7 +337,7 @@ const TypeDecoder = {
     // string_boundedSizeArray 
     "0x70": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x70",
             size: size,
@@ -627,7 +363,7 @@ const TypeDecoder = {
     // floatingPoint_fixedSizeArray_binary64 
     "0x5b": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x5b",
             size: size,
@@ -637,7 +373,7 @@ const TypeDecoder = {
     // floatingPoint_fixedSizeArray_binary32 
     "0x5a": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x5a",
             size: size,
@@ -647,7 +383,7 @@ const TypeDecoder = {
     // floatingPoint_boundedSizeArray_binary64 
     "0x53": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x53",
             size: size,
@@ -657,7 +393,7 @@ const TypeDecoder = {
     // floatingPoint_boundedSizeArray_binary32 
     "0x52": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x52",
             size: size,
@@ -699,7 +435,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_unsignedLong 
     "0x3f": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3f",
             size: size,
@@ -709,7 +445,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_unsignedInt 
     "0x3e": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3e",
             size: size,
@@ -719,7 +455,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_unsignedShort 
     "0x3d": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3d",
             size: size,
@@ -729,7 +465,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_unsignedByte 
     "0x3c": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3c",
             size: size,
@@ -739,7 +475,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_signedLong 
     "0x3b": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3b",
             size: size,
@@ -749,7 +485,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_signedInt 
     "0x3a": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x3a",
             size: size,
@@ -759,7 +495,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_signedShort 
     "0x39": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x39",
             size: size,
@@ -769,7 +505,7 @@ const TypeDecoder = {
     // integer_fixedSizeArray_signedByte 
     "0x38": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x38",
             size: size,
@@ -779,7 +515,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_unsignedLong 
     "0x37": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x37",
             size: size,
@@ -789,7 +525,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_unsignedInt 
     "0x36": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x36",
             size: size,
@@ -799,7 +535,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_unsignedShort 
     "0x35": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x35",
             size: size,
@@ -809,7 +545,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_unsignedByte 
     "0x34": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x34",
             size: size,
@@ -819,7 +555,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_signedLong 
     "0x33": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x33",
             size: size
@@ -829,7 +565,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_signedInt 
     "0x32": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x32",
             size: size
@@ -839,7 +575,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_signedShort 
     "0x31": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x31",
             size: size,
@@ -849,7 +585,7 @@ const TypeDecoder = {
     // integer_boundedSizeArray_signedByte 
     "0x30": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x30",
             size: size,
@@ -987,7 +723,7 @@ const TypeDecoder = {
     // boolean_fixedSizeArray 
     "0x18": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x18",
             size: size,
@@ -997,7 +733,7 @@ const TypeDecoder = {
     // boolean_boundedSizeArray 
     "0x10": (buffer: Buffer, offset: number, endian: ENDIAN) => {
         let newOffset = offset + 1;
-        const size = decodeSize(buffer, newOffset, endian, undefined);
+        const size = decodeSize(buffer, newOffset, endian);
         return {
             typeIndex: "0x10",
             size: size,

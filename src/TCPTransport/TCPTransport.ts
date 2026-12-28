@@ -1,33 +1,31 @@
-import { Socket } from "net";
 import { Buffer } from "buffer";
-import { userInfo, hostname } from "os";
+import { Socket } from "net";
+import { hostname, userInfo } from "os";
 
-import { generatePvaHeader, printMsg, readCaHeader, readPvaCommand, readPvaEndian, readPvaMessageType, setPayloadSizeInPvaHeader } from "../Global/GlobalMethods";
-import { ChannelMonitor } from "../Channel/ChannelMonitor";
-import { Channel_ACCESS_RIGHTS, PVA_STATUS_TYPE } from "../Channel/Channel";
-import { CA_MINOR_PROTOCOL_REVISION, CA_MSG_HEADER_OFFSETS, PVA_COMMANDS, PVA_ENDIAN, PVA_MESSAGE_SEGMENT_TYPE, PVA_MESSAGE_TYPE, PVA_MSG_HEADER_OFFSETS, PVA_MSG_HEADER_SIZE } from "../Global/Constants";
-import { CA_MSG_HEADER_SIZE } from "../Global/Constants";
-import { CA_COMMANDS } from "../Global/Constants";
-import { Channel } from "../Channel/Channel";
-import { Context, type_network_stats } from "../Context/Context";
-import { CA_EXTENDED_MESSAGE_HEADER_SIZE, CA_MESSAGE_HEADER_SIZE, MAX_TCP_RECV } from "../Global/Constants";
-import { CA_EXT_MSG_HEADER_OFFSETS } from "../Global/Constants";
-import { CA_EXT_MSG_HEADER_SIZE } from "../Global/Constants";
-import { generateCAHeader, getStringPaddedSize, GlobalMethods, isExtendedMessageHeader, splitCaMessage, splitPvaMessage } from "../Global/GlobalMethods";
-
-import { ECA, ECA_VALUES, ECA_SEVERITIES } from "../ECA/ECA";
-import { TCPTransportPromises } from "./TCPTransportPromises";
-import { Timeouts } from "../Timeouts/Timeouts";
-import { ChannelMonitor_STATES } from "../Channel/ChannelMonitor";
+import { Channel, Channel_ACCESS_RIGHTS, Channel_STATES, NO_CHANNEL_SERVER_ID, PVA_STATUS_TYPE, REFUSED_CHANNEL_DELAY } from "../Channel/Channel";
+import { ChannelMonitor, ChannelMonitor_STATES } from "../Channel/ChannelMonitor";
+import type { Context } from "../Context/Context";
+import { ECA, ECA_VALUES } from "../ECA/ECA";
+import {
+    CA_COMMANDS, CA_MINOR_PROTOCOL_REVISION, MAX_PAYLOAD_SIZE, PVA_COMMANDS, PVA_MESSAGE_SEGMENT_TYPE, PVA_MESSAGE_TYPE, PVA_MSG_HEADER_OFFSETS, PVA_MSG_HEADER_SIZE,
+} from "../Global/Constants";
+import {
+    encodePaddedString, generateCAHeader, generatePvaMessage, GlobalMethods, printMsg, readCaHeader, readPvaCommand, readPvaEndian,
+    readPvaMessageType, readPvaSegmentation, setPayloadSizeInPvaHeader, splitCaMessage, splitPvaMessage,
+} from "../Global/GlobalMethods";
 import { Intervals } from "../Intervals/Intervals";
-import { ENDIAN, readUInt32, readUInt8 } from "../PvaData/PvaMethods";
-import { typeIndexEnum } from "../PvaData/PvaData_typeEncoding";
+import { NetworkStats } from "../NetworkStats/NetworkStats";
+import { Promises } from "../Promises/Promises";
 import { decodeBitSets, decodeData, decodeStatus, getDecodingDataNewOffset } from "../PvaData/DataDecoder";
 import { encodeData } from "../PvaData/DataEncoder";
-import { decodeType, getDecodingTypeNewOffset, reduceStructTypeWithBitSets, setPvaTypesRegistry } from "../PvaData/TypeDecoder";
+import { typeIndexEnum } from "../PvaData/PvaData_typeEncoding";
+import { ENDIAN, NULL_SIZE, readUInt32, writeUInt32 } from "../PvaData/PvaMethods";
+import { decodeType, isPvaTypeMissing, reduceStructTypeWithBitSets, setPvaTypesRegistry } from "../PvaData/TypeDecoder";
 import { encodeType } from "../PvaData/TypeEncoder";
+import { Timeouts } from "../Timeouts/Timeouts";
+import { ReceiveBuffer } from "./ReceiveBuffer";
 
-/** 
+/**
  * The next state must be from the previous state
  */
 export enum TCPTransport_STATES {
@@ -35,92 +33,147 @@ export enum TCPTransport_STATES {
     CONNECTING, // connecting to the IOC tcp port
     CONNECTED, // connected to the IOC tcp port
     HANDSHAKING, // connected and handshaking with IOC
-    GREETED, // handshaked with IOC: received access right message 
+    GREETED, // handshaked with IOC: received access right message
     DESTROYED, // destroyed
 }
 
-// also see Channel
-// When a TCPTransport has a problem caused by others, will re-search all channels --> TCPTransport.destroy() + re-search all channels
-//  (1) TCP socket got an "error" event from CA server --> TCPTransport.destroy(false)
-//  (2) TCP socket got an "close" event from CA server --> TCPTransport.destroy(false)
-//  (3) no TCP packet after 30 seconds, and no reply from CA_PROTO_ECHO
-// When a TCPTransport is closed actively by client --> no re-search all channels
-//  (1) whole program exits --> --> TCPTransport.destroy(true)
-//  (2) no Channel in this TCPTransport
+// Seconds that a server has to reply to an echo message, CA_ECHO_TIMEOUT in caProto.h of EPICS base
+const ECHO_TIMEOUT = 5;
 
-// should only be created in Channel.createTCP()
+// Seconds without any progress before the last data for a server is given up when the connection is closed
+const CLOSING_TIMEOUT = 5;
+
+// Bytes that may wait for a server before the next write to it is refused. A large array may still be written at once.
+const MAX_UNSENT_BYTES = 16 * 1024 * 1024;
+
+// Limits in second for the period of the PVA echo messages, as in PVXS (clientconn.cpp)
+const MIN_PVA_ECHO_PERIOD = 1;
+const MAX_PVA_ECHO_PERIOD = 15;
+
+// Bits of the subcommand in a PVA message
+const PVA_SUBCOMMAND_INIT = 0x08;
+const PVA_SUBCOMMAND_LAST = 0x10;
+
+const type_connectionValidation = {
+    typeIndex: typeIndexEnum.complex_scalar_structure,
+    name: "connectionValidationRequest",
+    fields: {
+        serverreceiveBufferSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
+        serverIntrospectionRegistryMaxSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
+        authNZ: { typeIndex: typeIndexEnum.string_variableSizeArray },
+    }
+};
+
+// the credentials follow, with their type
+const type_connectionValidationResponse = {
+    typeIndex: typeIndexEnum.complex_scalar_structure,
+    name: "connectionValidationResponse",
+    fields: {
+        clientReceiveBufferSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
+        clientIntrospectionRegistryMaxSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
+        connectionQos: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
+        authNZ: { typeIndex: typeIndexEnum.string_scalar },
+    }
+};
+
+const type_userAndHost = {
+    typeIndex: typeIndexEnum.complex_scalar_structure,
+    name: "",
+    id: 0,
+    fields: {
+        user: { typeIndex: typeIndexEnum.string_scalar },
+        host: { typeIndex: typeIndexEnum.string_scalar },
+    }
+};
+
+const type_pvaMessage = {
+    typeIndex: typeIndexEnum.complex_scalar_structure,
+    name: "message",
+    fields: {
+        requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
+        // 0 === info, 1 === warning, 2 === error, 3 === fatal error
+        messageType: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
+        // human readable string
+        message: { typeIndex: typeIndexEnum.string_scalar },
+    }
+};
+
+/**
+ * Name of the user, "nobody" if the system does not know it, e.g. in a container. PVXS does the same.
+ */
+function getUserName(): string {
+    try {
+        return userInfo().username;
+    } catch (e) {
+        return "nobody";
+    }
+}
+
+const isSuccess = (status: Record<string, any>) =>
+    [PVA_STATUS_TYPE.OKOK, PVA_STATUS_TYPE.OK, PVA_STATUS_TYPE.WARNING].includes(status["type"]);
+
+/**
+ * TCP connection to a CA or PVA server, with all channels of this server.
+ *
+ * When it has a problem caused by others, all its channels are searched again, see destroySoft()
+ *  (1) the TCP socket got an "error" or "close" event from the server
+ *  (2) the server does not send anything for a while, see startWatchdog()
+ *  (3) the server sends something that is not a message
+ *
+ * When it is closed actively by the client, its channels are gone, too, see destroyHard()
+ *  (1) the whole program exits
+ *  (2) there is no channel left in this TCPTransport
+ *
+ * It should only be created in Channel.createTcpTransport()
+ */
 export class TCPTransport {
+    private readonly context: Context;
 
     // socket
-    private socket: Socket = new Socket();;
-    private serverPort: number;
-    private serverAddress: string;
-    private serverSchedulingPriority: number;
-    private protocol: "pva" | "ca";
-
-
-
-    // PVA endian from server
+    private readonly socket: Socket = new Socket();
+    private readonly serverPort: number;
+    private readonly serverAddress: string;
+    private readonly serverSchedulingPriority: number;
+    private readonly protocol: "pva" | "ca";
+    private readonly key: string;
+    private state: TCPTransport_STATES = TCPTransport_STATES.NOT_CONNECTED;
+    // when the handshake was finished, undefined if it is not
+    private greetedTime: number | undefined = undefined;
+    // undefined until the CA server tells it, an old one does not
+    private serverCaMinorVersion: number | undefined = undefined;
 
     /**
-     * This endian is used for 
-     * 
-     *  (1) **encoding** TCP messages sent to the PVA server, and
-     *  
-     *  (2) **decoding** the message received from the PVA server **if** the 
-     *      PVA_PROTO_SET_BYTE_ORDER (0x02) payload value is 0x00000000. If the payload
-     *      value of PVA_PROTO_SET_BYTE_ORDER (0x02) is 0xffffffff, the endian for decoding 
-     *      message is from the message itself.
-     * 
+     * This endian is used for **encoding** TCP messages sent to the PVA server. It is set by
+     * the PVA_PROTO_SET_BYTE_ORDER (0x02) message from the server.
+     *
+     * A received message is always decoded with the endian in its own header.
      */
     private endian: ENDIAN = ENDIAN.LITTLE;
-    private useGlobalEndianForDecoding: boolean = false;
-    private pvaTypesRegistry: Record<string, any> = {};
+    private readonly pvaTypesRegistry: Record<string, any> = {};
+    // the authentication methods that the PVA server offers
+    private pvaAuthenticationMethods: string[] = [];
 
-    // relationships
-    private context: Context;
-    private channels: Record<string, Channel> = {};
-
-    // id and state
-    private readonly key: string;
-    private state: TCPTransport_STATES = TCPTransport_STATES.NOT_CONNECTED;;
-
-    // monitor
-    // each channel monitor must have an ID provided by the CA client
-    // this ID is unique for each TCP connection
-    private monitorSubscriptionId: number = 0;
-    // subscriptionId vs ChannelMonitor
-    // this object is for quickly finding the ChannelMonitor object from a subscription ID
-    // it is useful for CA_PROTO_EVENT_ADD message from IOC, which only carries a subscription ID
-    private monitors: Record<string, ChannelMonitor> = {};
+    // key is the PV name
+    private readonly channels: Map<string, Channel> = new Map();
+    // key is the subscription ID, a message from the server carries only this ID
+    private readonly monitors: Map<number, ChannelMonitor> = new Map();
 
     // message
-    // todo: stich TCP packets, modify splitMessage()
-    private residualMessage: Buffer = Buffer.from("");
-    private recentMsgTime: number = Date.now();;
+    private readonly receiveBuffer: ReceiveBuffer;
+    // segments of the PVA message that is being received
+    private pvaSegments: Buffer[] = [];
+    // size of their payloads
+    private pvaSegmentsSize: number = 0;
+    // The number of seconds without any data from the server. It is counted, because the clock of the computer may be set to
+    // another time, and because the data that arrived during a pause of this process is not read yet when its timers run.
+    private silentSeconds: number = 0;
 
     // asynchronous
-    private timeouts: Timeouts = new Timeouts();
-    private promises: TCPTransportPromises = new TCPTransportPromises();;
-    private intervals: Intervals = new Intervals();;
+    private readonly timeouts: Timeouts = new Timeouts();
+    private readonly promises: Promises = new Promises();
+    private readonly intervals: Intervals = new Intervals();
 
-    // network statistics
-    private networkStats: type_network_stats = {
-        packetsReceivedInLastSecond: 0,
-        bytesReceivedInLastSecond: 0,
-        caMessagesReceivedInLastSecond: 0,
-        packetsSentInLastSecond: 0,
-        bytesSentInLastSecond: 0,
-        caMessagesSentInLastSecond: 0,
-        startTime: 0,
-        endTime: 0,
-    };
-    private packetsReceivedInLastSecond: number = 0;
-    private bytesReceivedInLastSecond: number = 0;
-    private caMessagesReceivedInLastSecond: number = 0;
-    private packetsSentInLastSecond: number = 0;
-    private bytesSentInLastSecond: number = 0;
-    private caMessagesSentInLastSecond: number = 0;
+    private readonly networkStats: NetworkStats = new NetworkStats();
 
     constructor(
         context: Context,
@@ -129,1872 +182,943 @@ export class TCPTransport {
         serverSchedulingPriority: number,
         protocol: "pva" | "ca",
     ) {
-        this.serverSchedulingPriority = serverSchedulingPriority;
         this.context = context;
-
-        this.protocol = protocol;
-
         this.serverPort = serverPort;
         this.serverAddress = serverAddress;
+        this.serverSchedulingPriority = serverSchedulingPriority;
+        this.protocol = protocol;
+        this.receiveBuffer = new ReceiveBuffer(protocol === "pva" ? splitPvaMessage : splitCaMessage);
         this.key = `${this.serverAddress}:${this.serverPort}:${this.serverSchedulingPriority}`;
         // after the key is generated
         context.getTcpTransports().addTcpTransport(this);
-
-        this.startInactiveTimers();
-
-
-        // network statistics
-        this.getIntervals().addInterval("NETWORK_STATS", 1, () => {
-            this.getNetworkStats()["packetsReceivedInLastSecond"] = this.packetsReceivedInLastSecond;
-            this.getNetworkStats()["bytesReceivedInLastSecond"] = this.bytesReceivedInLastSecond;
-            this.getNetworkStats()["caMessagesReceivedInLastSecond"] = this.caMessagesReceivedInLastSecond;
-            this.getNetworkStats()["packetsSentInLastSecond"] = this.packetsSentInLastSecond;
-            this.getNetworkStats()["bytesSentInLastSecond"] = this.bytesSentInLastSecond;
-            this.getNetworkStats()["caMessagesSentInLastSecond"] = this.caMessagesSentInLastSecond;
-            this.getNetworkStats()["startTime"] = this.getNetworkStats()["endTime"];
-            this.getNetworkStats()["endTime"] = Date.now();
-            this.packetsReceivedInLastSecond = 0;
-            this.bytesReceivedInLastSecond = 0;
-            this.caMessagesReceivedInLastSecond = 0;
-            this.packetsSentInLastSecond = 0;
-            this.bytesSentInLastSecond = 0;
-            this.caMessagesSentInLastSecond = 0;
-        },
-            []
-        );
-
-        let pvaConnTmo = this.getContext().getEnv("EPICS_PVA_CONN_TMO") as number;
-        // the PVA server must receive a TCP packet within EPICS_PVA_CONN_TMO seconds (default 40 s)
-        // otherwise, it will disconnect
-        // we send out a PVA_PROTO_ECHO packet twice within this period
-        this.getIntervals().addInterval("PVA_ECHO", pvaConnTmo / 2 - 0.5, () => {
-            this.send_PVA_PROTO_ECHO();
-        },
-            []
-        );
-
-        this.getIntervals().startInterval("NETWORK_STATS");
+        this.startWatchdog();
     }
-
 
     // ----------------------- connection ---------------------------
 
     /**
-     * Connect to IOC's TCP port. 
-     * 
+     * Connect to IOC's TCP port. It returns at once if this is done already.
+     *
      * If anything wrong with the connection process or the connection itself, soft destroy the TCPTransport.
-     * 
-     * This method is derived from below initialize()
+     * This sends all channels that were associated with it before back to the search.
+     *
+     * @throws when the connection cannot be established
      */
-    connectSocket = async () => {
-
-        if (this.getState() === TCPTransport_STATES.NOT_CONNECTED) {
-            // normal situation, continue
-        } else if (this.getState() === TCPTransport_STATES.CONNECTING) {
-            GlobalMethods.debugLog("Connect socket: There is another connectSocket() going on, be patient");
-            const promiseObj = this.getPromises().get("TCP_SOCKET_CONNECT");
-            // lifted upon TCP connection established
-            await promiseObj;
-            return;
-        } else if (this.getState() === TCPTransport_STATES.CONNECTED) {
-            // TCP is already connected, 
-            // there is nothing wrong in this case, return immediately
-            GlobalMethods.debugLog("Connect socket interrupted: this TCPTransoport is already CONNECTED");
-            return;
-        } else if (this.getState() === TCPTransport_STATES.HANDSHAKING) {
-            // TCP is already connected and in handshaking state,
-            // there is nothing wrong in this case, return immediately
-            GlobalMethods.debugLog("Connect socket interrupted: this TCPTransoport is HANDSHAKING");
-            return;
-        } else if (this.getState() === TCPTransport_STATES.DESTROYED) {
-            // this is unrecoverable fault, will cause Channel.destoryHard() in Context.createChannel()
-            throw new Error("Connect socket interrupted: this TCPTransoport is DESTROYED");
-        } else if (this.getState() === TCPTransport_STATES.GREETED) {
-            // TCP is already greeted with IOC, 
-            // there is nothing wrong in this case, return immediately
-            GlobalMethods.debugLog("Connect socket interrupted: this TCPTransoport is already GREETED");
-            return;
-        } else {
-            // this is unrecoverable fault, will cause Channel.destoryHard() in Context.createChannel()
-            throw new Error(`Unknown TCPTransport state ${this.getState()}`);
+    async connectSocket() {
+        if (this.state === TCPTransport_STATES.DESTROYED) {
+            throw new Error("Connect socket interrupted: this TCPTransport is DESTROYED");
         }
-
+        if (this.state === TCPTransport_STATES.CONNECTING) {
+            // for another channel
+            await this.promises.get("TCP_SOCKET_CONNECT");
+            return;
+        }
+        if (this.state !== TCPTransport_STATES.NOT_CONNECTED) {
+            return;
+        }
         this.setState(TCPTransport_STATES.CONNECTING);
 
-        // events for TCP socket
-        this.getSocket().on("data", (msg: Buffer) => {
-            try {
-                this.messageHandler(msg);
-            } catch (e) {
-                GlobalMethods.errorLog(e);
-            }
-        });
+        this.socket.on("data", (data: Buffer) => this.messageHandler(data));
 
-        /**
-         * emitted when there is an error, we should soft destroy this TCPTransoport
-         * so that its channels continues to re-search
-         */
-        this.getSocket().on("error", () => {
-            GlobalMethods.errorLog(`Error on tcpTransport for ${this.serverAddress}:${this.serverPort}`);
+        this.socket.on("error", (e: Error) => {
+            GlobalMethods.errorLog(`Error on tcpTransport for ${this.serverAddress}:${this.serverPort}: ${e.message}`);
             this.destroySoft();
         });
 
-        /**
-         * emitted when remote TCP socket is closed gracefully, e.g. Ctrl+C the IOC, 
-         * or this TCP connection is rejected by the IOC. In this case, we should 
-         * softly destroy this TCPTransoport to allow channels to re-search
-         */
-        this.getSocket().on("close", (reason) => {
-            GlobalMethods.infoLog(`TCP connection closed by server, destroy TCPTransport object for ${this.key}`);
+        // emitted when remote TCP socket is closed gracefully, e.g. Ctrl+C the IOC,
+        // or this TCP connection is rejected by the IOC
+        this.socket.on("close", () => {
+            GlobalMethods.infoLog(`TCP connection closed, destroy TCPTransport object for ${this.key}`);
             this.destroySoft();
         });
 
         try {
-            // this Promise is not blocking at this step, but blocks 
-            // at the next step handShakeWithIoc()
-            // A race condition *might* (though not seen yet) happen if the PVA_PROTO_CONNECTION_VALIDATION arrives
-            // at and processed by the client earlier than the handShakeWithIoc() is invoked.
-            // If this happens, the program will be stuck at the handShakeWithIoc() because the 
-            // Promise PVA_PROTO_CONNECTION_VALIDATION is never going to be resolved, the PVA_PROTO_CONNECTION_VALIDATION
-            // message already "resolved" it even before this Promise is created.
-            // So, we create this Promise early in here to prevent this possible race condition.
-            this.promises.append("PVA_PROTO_CONNECTION_VALIDATION", false);
-
-            this.getPromises().append("TCP_SOCKET_CONNECT", true);
-            const promiseObj = this.getPromises().get("TCP_SOCKET_CONNECT");
-
-            // TCP handshake with CA server, emit "connect" event
-            this.getSocket().connect(this.serverPort, this.serverAddress, () => {
-                this.getPromises().resolve("TCP_SOCKET_CONNECT", "");
-            });
-
-            // lifted upon TCP connection established
-            await promiseObj;
-
-            // start periodic PVA_ECHO message to server
-            // the server will close the TCP connection after EPICS_PVA_CONN_TMO seconds
-            if (this.getProtocol() === "pva") {
-                this.getIntervals().startInterval("PVA_ECHO");
-            }
-
+            // A PVA server sends this message as soon as the connection is made, the Promise must exist before that.
+            this.promises.append("PVA_PROTO_CONNECTION_VALIDATION");
+            const connected = this.promises.append("TCP_SOCKET_CONNECT");
+            // A small message must not wait until the previous one is acknowledged, as in libca (tcpiiu.cpp) and PVXS (clientconn.cpp)
+            this.socket.setNoDelay(true);
+            this.socket.connect(this.serverPort, this.serverAddress, () => this.promises.resolve("TCP_SOCKET_CONNECT", ""));
+            await connected;
+            this.requireState(TCPTransport_STATES.CONNECTING);
             this.setState(TCPTransport_STATES.CONNECTED);
         } catch (e) {
-            // destroy this TCPTransoport object, and re-search all channels
-            GlobalMethods.errorLog(`Error connecting to TCP port ${this.serverAddress}:${this.serverPort}.`, e);
+            // destroy this TCPTransport object, and re-search all channels
+            GlobalMethods.debugLog(`Error connecting to TCP port ${this.serverAddress}:${this.serverPort}.`, e);
             this.destroySoft();
+            throw e;
         }
         GlobalMethods.infoLog(`TCPTransport ${this.key} initialization finished`);
-    };
-
-
-    /**
-     * 
-     * Handshake with the IOC.
-     * 
-     * For CA: send handshake messages to IOC: CA_PROTO_VERSION, CA_PROTO_CLIENT_NAME, and CA_PROTO_HOST_NAME
-     * and wait for the reply of CA_PROTO_VERSION
-     * the other 2 messages cause a reply of CA_PROTO_ACCESS_RIGHTS, which is handled in its own callback
-     * 
-     *
-     * In old version CA server, the CA_PROTO_VERSION does not come with a reply. So we do not block 
-     * this function on the high level function, 
-     * i.e. instead of using "await handShakeWithIoc()", we use "handShakeWithIoc()"
-     * 
-     * For PVA: after the TCP connection is established, the IOC immediately sends the PVA_PROTO_CONNECTION_VALIDATION (0x01)
-     * message to the client. This message contains some buffer size and authentication info of the server. 
-     * After received the validation message, the client sends out the CONNECITON VALIDATION REPONSE 
-     * message to server, which includes the buffer sizes and authentication info.
-     * 
-     * This function is invoked after the TCP connection is established. The IOC immediately sends 
-     * the PVA_PROTO_CONNECTION_VALIDATION message back to the client when the TCP connection is 
-     * established. 
-     * 
-     */
-
-
-    handShakeWithIoc = async () => {
-
-        if (this.getState() === TCPTransport_STATES.CONNECTED) {
-            // normal situation, continue
-        } else if (this.getState() === TCPTransport_STATES.HANDSHAKING) {
-            const promiseObj = this.promises.get("CA_PROTO_VERSION");
-            GlobalMethods.debugLog("TCP handshaking: there is already another handshake running, waiting");
-            await promiseObj;
-            return;
-        } else if (this.getState() === TCPTransport_STATES.CONNECTING) {
-            // unrecoverable fault
-            // this throw will be caught by Context.createChannel(), and this channel will be destroyed hard
-            // the TCPTransoport must be at CONNECTED state to handshake
-            // unlike above TCPTransport_STATES.HANDSHAKING, we cannot wait for any Promise
-            throw new Error("TCP handshaking interrupted: this TCPTransoport must be CONNECTED, but it is CONNECTING");
-        } else if (this.getState() === TCPTransport_STATES.DESTROYED) {
-            // unrecoverable fault
-            throw new Error("TCP handshaking interrupted: this TCPTransoport is DESTROYED");
-        } else if (this.getState() === TCPTransport_STATES.GREETED) {
-            // this TCPTransoport has handshaked (greeted) with the IOC
-            // there is nothing wrong in this case, return immediately
-            GlobalMethods.debugLog("TCP handshaking interrupted: this TCPTransoport already GREETED");
-            return;
-        } else if (this.getState() === TCPTransport_STATES.NOT_CONNECTED) {
-            // unrecoverable fault
-            // this throw will be caught by Context.createChannel(), and this channel will be destroyed hard
-            // the TCPTransoport must be at CONNECTED state to handshake
-            // unlike above TCPTransport_STATES.HANDSHAKING, we cannot wait for any Promise
-            throw new Error("TCP handshaking interrupted: this TCPTransoport is NOT_CONNECTED");
-        } else {
-            // unrecoverable fault
-            throw new Error(`TCP handshaking interrupted: unknown TCPTransoport state ${this.getState()}`);
-        }
-
-        this.setState(TCPTransport_STATES.HANDSHAKING);
-
-        if (this.getProtocol() === "ca") {
-
-            this.promises.append("CA_PROTO_VERSION", false);
-            const promiseObj = this.promises.get("CA_PROTO_VERSION");
-
-            this.sendFirstFewMessages();
-
-            // making the whole connection unable to proceed.
-            //todo: what is the behavior if rejected
-            await promiseObj;
-        } else {
-
-            // append promises first
-
-            // Promise PVA_PROTO_CONNECTION_VALIDATION is added in this.connectSocket() method 
-            // to prevent possible race condition. It is resolved when the client receives
-            // the PVA_PROTO_CONNECTION_VALIDATION message from server. This message
-            // is immediately sent out when the TCP connectio is established.
-            // this.promises.append("PVA_PROTO_CONNECTION_VALIDATION", false);
-
-            this.promises.append("PVA_PROTO_CONNECTION_VALIDATED", false);
-            const promiseObj = this.promises.get("PVA_PROTO_CONNECTION_VALIDATION");
-            const promiseObj2 = this.promises.get("PVA_PROTO_CONNECTION_VALIDATED");
-
-            await promiseObj;
-
-            //  send out PVA_PROTO_CONNECTION_VALIDATION_RESPONSE to server
-            this.send_PVA_PROTO_CONNECTION_VALIDATION_RESPONSE();
-
-            // wait for the PVA_PROTO_CONNECTION_VALIDATED from server
-            await promiseObj2;
-        }
-
-        this.setState(TCPTransport_STATES.GREETED);
     }
 
     /**
-     * Start the TCP connection inactive detection countdowns.
-     * 
-     * If we have not received any TCP message from an IOC after EPICS_CA_BEACON_PERIOD seconds,
-     * we send out a CA_PROTO_ECHO message, hoping to receive a CA_PROTO_ECHO reply (immediately).
-     * 
-     * These active detection countdowns are reset upon received any TCP message.
-     * 
-     * If we still have not received any message from this IOC after the last CA_PROTO_ECHO is sent out,
-     * we softly destroy this TCPTransoport object and re-search all associated channels.
-     * 
+     * Handshake with the IOC, after the TCP connection is established. It returns at once if this is done already.
+     *
+     * For CA: send handshake messages to IOC: CA_PROTO_VERSION, CA_PROTO_CLIENT_NAME, and CA_PROTO_HOST_NAME
+     * and wait for the reply of CA_PROTO_VERSION
+     * the other 2 messages cause a reply of CA_PROTO_ACCESS_RIGHTS, which is handled in its own callback
+     *
+     * In old version CA server, the CA_PROTO_VERSION does not come with a reply. So we do not block
+     * the high level function, i.e. instead of using "await handShakeWithIoc()", we use "handShakeWithIoc()"
+     *
+     * For PVA:
+     * (1) the server sends PVA_PROTO_CONNECTION_VALIDATION as soon as the TCP connection is established. It contains some
+     *     buffer sizes and the authentication methods of the server.
+     * (2) the client replies with the same command: it selects a method, and sends its user and host name
+     * (3) the server sends PVA_PROTO_CONNECTION_VALIDATED
+     *
+     * @throws when the TCPTransport is not connected, or is destroyed during the handshake
      */
-    startInactiveTimers = () => {
+    async handShakeWithIoc() {
+        if (this.state === TCPTransport_STATES.GREETED) {
+            return;
+        }
+        if (this.state === TCPTransport_STATES.HANDSHAKING) {
+            // for another channel. A PVA channel must be created after the client is authenticated: some servers decide at this
+            // moment if this user is allowed to write.
+            await this.promises.get(this.protocol === "ca" ? "CA_PROTO_VERSION" : "PVA_PROTO_CONNECTION_VALIDATED");
+            return;
+        }
+        this.requireState(TCPTransport_STATES.CONNECTED);
+        this.setState(TCPTransport_STATES.HANDSHAKING);
 
-        let beaconPeriod = this.getContext().getEnv("EPICS_CA_BEACON_PERIOD") as number;
-        let pvaConnTmo = this.getContext().getEnv("EPICS_PVA_CONN_TMO") as number;
+        if (this.protocol === "ca") {
+            const versionReply = this.promises.append("CA_PROTO_VERSION");
+            this.sendFirstFewMessages();
+            await versionReply;
+        } else {
+            const validated = this.promises.append("PVA_PROTO_CONNECTION_VALIDATED");
+            await this.promises.get("PVA_PROTO_CONNECTION_VALIDATION");
+            this.send_PVA_PROTO_CONNECTION_VALIDATION_RESPONSE();
+            await validated;
+        }
 
-        const timeoutPeriod = this.getProtocol() === "ca" ? beaconPeriod : pvaConnTmo;
+        this.requireState(TCPTransport_STATES.HANDSHAKING);
+        this.setState(TCPTransport_STATES.GREETED);
+        this.greetedTime = Date.now();
 
-        const dt1 = (timeoutPeriod + 1);
-        const dt2 = (timeoutPeriod * 2 + 1);
+        if (this.protocol === "pva") {
+            // The server closes the connection when it does not receive anything for its own EPICS_PVA_CONN_TMO.
+            const period = this.context.getEnv("EPICS_PVA_CONN_TMO") * 3 / 8;
+            this.intervals.start("PVA_ECHO", Math.max(MIN_PVA_ECHO_PERIOD, Math.min(MAX_PVA_ECHO_PERIOD, period)), () => this.send_PVA_PROTO_ECHO());
+        }
+    }
 
-        this.timeouts.addTimeout(
-            "inactiveTimer1",
-            dt1, // unit: second
-            this.getProtocol() === "ca" ? this.send_CA_PROTO_ECHO : this.send_PVA_PROTO_ECHO,
-            []
-        );
-        this.timeouts.addTimeout(
-            "inactiveTimer2",
-            dt2,
-            this.destroySoft,
-            []
-        );
+    /**
+     * End connectSocket() or handShakeWithIoc() if this TCPTransport was destroyed while they waited.
+     */
+    private requireState(state: TCPTransport_STATES) {
+        if (this.state !== state) {
+            throw new Error(`TCPTransport ${this.key} is ${TCPTransport_STATES[this.state]} instead of ${TCPTransport_STATES[state]}`);
+        }
+    }
 
-        this.timeouts.startTimeout("inactiveTimer1");
-        this.timeouts.startTimeout("inactiveTimer2");
+    /**
+     * Disconnect from a server that does not send any data, also while we connect to it.
+     *
+     * A CA server is asked with a CA_PROTO_ECHO message after some time of silence, and it must reply. A PVA server always
+     * sends something, because it replies to the periodic echo messages.
+     */
+    private startWatchdog() {
+        const { echoTime, lifeTime } = this.getSilenceLimits();
+        this.intervals.start("EVERY_SECOND", 1, () => {
+            this.networkStats.update();
+            this.silentSeconds++;
+            if (this.silentSeconds >= lifeTime) {
+                GlobalMethods.infoLog(`Server ${this.key} was silent for ${this.silentSeconds} s, disconnect`);
+                this.destroySoft();
+            } else if (this.silentSeconds === echoTime && this.state >= TCPTransport_STATES.HANDSHAKING) {
+                this.send_CA_PROTO_ECHO();
+            }
+        }, false);
+    }
+
+    /**
+     * Seconds without any data from the server until we send a CA_PROTO_ECHO, and until the connection is taken for lost
+     */
+    private getSilenceLimits(): { echoTime: number | undefined, lifeTime: number } {
+        if (this.protocol === "pva") {
+            // the first second is not a full one, it ends with the next check
+            return { echoTime: undefined, lifeTime: this.context.getEnv("EPICS_PVA_CONN_TMO") + 1 };
+        }
+        if (this.context.getEnvInstance().getEnvSource("EPICS_CA_CONN_TMO") !== "default") {
+            // as in libca (tcpRecvWatchdog.cpp)
+            const echoTime = Math.ceil(this.context.getEnv("EPICS_CA_CONN_TMO"));
+            return { echoTime: echoTime, lifeTime: echoTime + ECHO_TIMEOUT };
+        }
+        const beaconPeriod = this.context.getEnv("EPICS_CA_BEACON_PERIOD");
+        const echoTime = Math.ceil(beaconPeriod + 1);
+        return { echoTime: echoTime, lifeTime: Math.max(beaconPeriod * 2 + 1, echoTime + ECHO_TIMEOUT) };
+    }
+
+    /**
+     * Check a CA server whose beacons became irregular, e.g. because the IOC was rebooted.
+     *
+     * The beacons alone are not a proof: they may be lost on the network, or we may have been too busy to read them in
+     * time. A server that is alive replies to CA_PROTO_ECHO. If it does not reply, the connection is lost.
+     */
+    checkServerIsAlive() {
+        if (this.timeouts.isRunning("ECHO") || this.state !== TCPTransport_STATES.GREETED) {
+            return;
+        }
+        let hasReplied = false;
+        this.socket.once("data", () => { hasReplied = true; });
+        this.send_CA_PROTO_ECHO();
+        this.timeouts.start("ECHO", ECHO_TIMEOUT, () => {
+            // If this process was paused, the timers run before the socket is read. Let it read the reply first.
+            setImmediate(() => {
+                if (!hasReplied) {
+                    this.destroySoft();
+                }
+            });
+        });
     }
 
     // ----------------------- senders ------------------------------
 
-    send = (buffer: Buffer) => {
-        if (this.getProtocol() === "ca") {
-            const { messages, residualMessage } = splitCaMessage(buffer);
-
-            for (let message of messages) {
-                printMsg(message, { address: this.serverAddress, port: this.serverPort }, "Sending TCP");
-            }
-
-            // update network statistics
-            this.caMessagesSentInLastSecond = this.caMessagesSentInLastSecond + messages.length;
-            this.packetsSentInLastSecond = this.packetsSentInLastSecond + 1;
-            this.bytesSentInLastSecond = this.bytesSentInLastSecond + buffer.length;
-
-        } else {
-            const { messages, residualMessage } = splitPvaMessage(buffer, "tcp", PVA_ENDIAN);
-
-            for (let message of messages) {
-                printMsg(message, { address: this.serverAddress, port: this.serverPort }, "Sending TCP");
-            }
-
-            // update network statistics
-            this.caMessagesSentInLastSecond = this.caMessagesSentInLastSecond + messages.length;
-            this.packetsSentInLastSecond = this.packetsSentInLastSecond + 1;
-            this.bytesSentInLastSecond = this.bytesSentInLastSecond + buffer.length;
-
+    /**
+     * Send one or several complete messages.
+     *
+     * All messages of one turn of the event loop leave together, e.g. the requests for all PVs of a display.
+     */
+    send(data: Buffer, numberOfMessages: number = 1) {
+        if (this.state === TCPTransport_STATES.DESTROYED) {
+            // the channels say goodbye while they are being destroyed, but the connection is already lost
+            return;
         }
-
-        try {
-            this.getSocket().write(buffer);
-        } catch (e) {
-            GlobalMethods.errorLog(e);
+        this.logMessage(data, "Sending TCP");
+        this.networkStats.countSent(data.length, numberOfMessages);
+        if (this.socket.writableCorked === 0) {
+            this.socket.cork();
+            process.nextTick(() => this.socket.uncork());
         }
-    };
+        this.socket.write(data);
+    }
+
+    /** Whether the server has not read the previous messages for so long that they would fill the memory. */
+    isCongested(): boolean {
+        return this.socket.writableLength > MAX_UNSENT_BYTES;
+    }
+
+    sendPvaMessage(command: PVA_COMMANDS, ...payload: Buffer[]) {
+        this.send(generatePvaMessage(command, this.endian, ...payload));
+    }
 
     /**
      * Send out 3 messages to IOC right after the TCP connection is established.
-     * 
-     * (1) CA_PROTO_VERSION
-     * 
+     *
+     * (1) CA_PROTO_VERSION, it must be the first one
+     *
      * (2) CA_PROTO_CLIENT_NAME
-     * 
+     *
      * (3) CA_PROTO_HOST_NAME
      */
-    sendFirstFewMessages = () => {
-        // 0x00, CA_PROTO_VERSION
-        // verison must be sent out first
-        let buffer0x00 = generateCAHeader(
-            CA_COMMANDS.CA_PROTO_VERSION, // 0x00
-            0x00, // payload size
-            this.serverSchedulingPriority, // desired priority
-            CA_MINOR_PROTOCOL_REVISION, // version number
-            0x00, // reserved
-            0x00
-        ); // reserved
-
-        // 0x14, CA_PROTO_CLIENT_NAME
-        let username = userInfo().username;
-        let payloadSize = getStringPaddedSize(username);
-        let buffer0x14Header = generateCAHeader(CA_COMMANDS.CA_PROTO_CLIENT_NAME, payloadSize, 0x00, 0x00, 0x00, 0x00); // reserved, 0
-        let buffer0x14Payload = Buffer.alloc(payloadSize);
-        buffer0x14Payload.write(username);
-        const buffer0x14 = Buffer.concat([buffer0x14Header, buffer0x14Payload]);
-
-        // 0x15, CA_PROTO_HOST_NAME
-        let hostnameString = hostname();
-        payloadSize = getStringPaddedSize(hostnameString);
-        let buffer0x15Header = generateCAHeader(CA_COMMANDS.CA_PROTO_HOST_NAME, payloadSize, 0x00, 0x00, 0x00, 0x00);
-        let buffer0x15Payload = Buffer.alloc(payloadSize);
-        buffer0x15Payload.write(hostnameString);
-        const buffer0x15 = Buffer.concat([buffer0x15Header, buffer0x15Payload]);
-
-        // combine and send out
-        this.send(Buffer.concat([buffer0x00, buffer0x14, buffer0x15]));
-
-        GlobalMethods.debugLog(`TCPTransport sent first frew messages to ${this.serverAddress}:${this.serverPort}`);
+    private sendFirstFewMessages() {
+        const userName = encodePaddedString(getUserName());
+        const hostName = encodePaddedString(hostname());
+        this.send(Buffer.concat([
+            generateCAHeader(CA_COMMANDS.CA_PROTO_VERSION, 0, this.serverSchedulingPriority, CA_MINOR_PROTOCOL_REVISION, 0, 0),
+            generateCAHeader(CA_COMMANDS.CA_PROTO_CLIENT_NAME, userName.length, 0, 0, 0, 0),
+            userName,
+            generateCAHeader(CA_COMMANDS.CA_PROTO_HOST_NAME, hostName.length, 0, 0, 0, 0),
+            hostName,
+        ]), 3);
     }
 
-    send_CA_PROTO_ECHO = () => {
-        let buffer = generateCAHeader(
-            CA_COMMANDS.CA_PROTO_ECHO, // 0x17
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0
-        ); // reserved
-        this.send(buffer);
-    };
-
-
-    send_PVA_PROTO_ECHO = () => {
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelArrayRequestInit",
-            fields: {
-                somePayload: { typeIndex: typeIndexEnum.integer_variableSizeArray_unsignedByte },
-            }
-        }
-
-        const data = {
-            somePayload: [],
-        }
-
-        const endian = this.getEndian(undefined, "encoding");
-
-        const payloadBuffer = encodeData(type, data, endian);
-        const headerBuffer = generatePvaHeader(0x02, PVA_MESSAGE_TYPE.APPLICATION, PVA_MESSAGE_SEGMENT_TYPE.NOT_SEGMENT, endian);
-        setPayloadSizeInPvaHeader(headerBuffer, payloadBuffer.length, endian);
-
-        this.send(Buffer.concat([headerBuffer, payloadBuffer]));
+    private send_CA_PROTO_ECHO() {
+        this.send(generateCAHeader(CA_COMMANDS.CA_PROTO_ECHO, 0, 0, 0, 0, 0));
     }
 
+    send_CA_PROTO_CLEAR_CHANNEL(channelServerID: number, channelClientID: number) {
+        this.send(generateCAHeader(CA_COMMANDS.CA_PROTO_CLEAR_CHANNEL, 0, 0, 0, channelServerID, channelClientID));
+    }
 
-    send_PVA_PROTO_CONNECTION_VALIDATION_RESPONSE = () => {
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "connectionValidationResponse",
-            fields: {
-                clientReceiveBufferSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                clientIntrospectionRegistryMaxSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
-                connectionQos: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
-                authNZ: { typeIndex: typeIndexEnum.string_scalar },
-            }
-        }
+    send_PVA_PROTO_DESTROY_CHANNEL(channelServerID: number, channelClientID: number) {
+        const payload = Buffer.alloc(8);
+        // the ID of the server is the first one, unlike in PVA_PROTO_CREATE_CHANNEL
+        writeUInt32(channelServerID, payload, 0, this.endian);
+        writeUInt32(channelClientID, payload, 4, this.endian);
+        this.sendPvaMessage(PVA_COMMANDS.PVA_PROTO_DESTROY_CHANNEL, payload);
+    }
 
-        const typeUserAndHost = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "",
-            id: 0,
-            fields: {
-                user: { typeIndex: typeIndexEnum.string_scalar },
-                host: { typeIndex: typeIndexEnum.string_scalar },
-            }
-        };
+    private send_PVA_PROTO_ECHO() {
+        // the server sends the payload back, it is an empty array of bytes
+        this.sendPvaMessage(PVA_COMMANDS.PVA_PROTO_ECHO, Buffer.from([0]));
+    }
 
-
-        const data = {
+    /**
+     * Tell the server who we are. The method "ca" is only used if the server offers it, as in PVXS (clientconn.cpp).
+     */
+    private send_PVA_PROTO_CONNECTION_VALIDATION_RESPONSE() {
+        const method = this.pvaAuthenticationMethods.includes("ca") ? "ca" : "anonymous";
+        const response = encodeData(type_connectionValidationResponse, {
             clientReceiveBufferSize: 16000,
             clientIntrospectionRegistryMaxSize: 16000,
             connectionQos: 0,
-            authNZ: "ca",
-        }
-
-
-        const userName = userInfo().username;
-        const hostName = hostname();
-
-
-        const dataUserAndHost = {
-            user: userName,
-            host: hostName,
-        };
-
-        const endian = this.getEndian(undefined, "encoding");
-
-        const bufferDataAndHost_type = encodeType(typeUserAndHost, endian);
-        const bufferDataAndHost_data = encodeData(typeUserAndHost, dataUserAndHost, endian);
-        const bufferDataAndHost = Buffer.concat([bufferDataAndHost_type, bufferDataAndHost_data]);
-
-        const bufferPayload = encodeData(type, data, endian);
-        const bufferHeader = generatePvaHeader(PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATION, PVA_MESSAGE_TYPE.APPLICATION, PVA_MESSAGE_SEGMENT_TYPE.NOT_SEGMENT, endian);
-
-        setPayloadSizeInPvaHeader(bufferHeader, bufferPayload.length + bufferDataAndHost.length, endian);
-
-        this.send(Buffer.concat([bufferHeader, bufferPayload, bufferDataAndHost]));
+            authNZ: method,
+        }, this.endian);
+        const credentials = method === "ca" ? [
+            encodeType(type_userAndHost, this.endian),
+            encodeData(type_userAndHost, { user: getUserName(), host: hostname() }, this.endian),
+        ] : [Buffer.from([NULL_SIZE])]; // no type and no data
+        this.sendPvaMessage(PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATION, response, ...credentials);
     }
-
-
 
     // ----------------------- destroy ------------------------------
 
     /**
-     * Destroy the TCPTransoport hard.
-     * 
-     * It removes this TCPTransoport object from the program. We need to create another
-     * object if the program needs a TCP transport object.
-     * 
-     * It has very little difference from the "soft" destroy.
-     * "hard" means the channels are destroyed hard, i.e. they won't try to re-search and connect.
-     * "soft" means the channels are destroy softly, they will automatically re-search and connect.
+     * Destroy this TCPTransport and all its channels. They are not connected again.
      */
-    destroyHard = () => {
+    destroyHard() {
         this.destroy("hard");
-    };
+    }
 
     /**
-     * Destroy the TCPTransoport hard.
-     * 
-     * It removes this TCPTransoport object from the program. We need to create another
-     * object if the program needs a TCP transport object.
-     * 
-     * It has very little difference from the "soft" destroy.
-     * "hard" means the channels are destroyed hard, i.e. they won't try to re-search and connect.
-     * "soft" means the channels are destroy softly, they will automatically re-search and connect.
+     * Destroy this TCPTransport. Its channels are searched again, and connected with a new TCPTransport.
      */
-    destroySoft = () => {
-        this.destroy("soft")
-    };
+    destroySoft() {
+        this.destroy("soft");
+    }
 
     /**
-     * Destroy a TCPTransport 
-     * 
+     * Destroy a TCPTransport
+     *
      * (1) set new state to DESTROYED
-     * 
+     *
      * (2) destroy all channels, soft or hard
-     *     This is the only difference between soft and hard destroy of the TCPTransoport
-     * 
-     * (3) destroy TCP socket, it only emits a "close" event
-     * 
-     * (4) reject all promises in TCPTransoport.promises()
-     * 
-     * (5) clear all timeouts in TCPTransoport.timeouts
-     * 
-     * (6) clear all intervals in TCPTransoport.intervals
-     * 
-     * (7) remove TCPTransport from TCPTransports
+     *
+     * (3) send the messages that wait for the end of this turn, and destroy TCP socket, it only emits a "close" event.
+     *     For hard destroy wait until the server has taken all data.
+     *
+     * (4) reject all promises and clear all timers
+     *
+     * (5) remove TCPTransport from TCPTransports, and drop the data of incomplete messages
      */
-    private destroy = (option: "soft" | "hard") => {
-
+    private destroy(option: "soft" | "hard") {
         // (1)
-        if (this.getState() === TCPTransport_STATES.DESTROYED) {
-            // already destroyed, no need to destroy again
+        if (this.state === TCPTransport_STATES.DESTROYED) {
             return;
-        } else if (this.getState() === TCPTransport_STATES.CONNECTED) {
-            // normal case, continue
-        } else if (this.getState() === TCPTransport_STATES.CONNECTING) {
-            // normal case, continue
-        } else if (this.getState() === TCPTransport_STATES.GREETED) {
-            // normal case, continue
-        } else if (this.getState() === TCPTransport_STATES.HANDSHAKING) {
-            // normal case, continue
-        } else if (this.getState() === TCPTransport_STATES.NOT_CONNECTED) {
-            // normal case, continue
         }
-        this.state = TCPTransport_STATES.DESTROYED;
+        this.setState(TCPTransport_STATES.DESTROYED);
 
         // (2)
+        // the channels remove themselves from the list
+        const channels = [...this.channels.values()];
         if (option === "soft") {
-            this.destroyAllChannelsSoft();
+            const workingTime = this.greetedTime === undefined ? 0 : (Date.now() - this.greetedTime) / 1000;
+            const delay = this.context.getTcpTransports().obtainReconnectDelay(`${this.serverAddress}:${this.serverPort}`, workingTime);
+            channels.forEach(channel => channel.destroySoft(delay));
         } else {
-            this.destroyAllChannelsHard();
+            channels.forEach(channel => channel.destroyHard());
         }
 
         // (3)
-        this.getSocket().destroy();
+        this.socket.uncork();
+        if (option === "hard" && !this.socket.connecting && this.socket.writableLength > 0) {
+            // e.g. a large array that was written just before its channel is closed
+            this.socket.setTimeout(CLOSING_TIMEOUT * 1000, () => this.socket.destroy());
+            this.socket.destroySoon();
+        } else {
+            this.socket.destroy();
+        }
 
         // (4)
-        this.getPromises().rejectAll(`TCPTransoprt destoryed ${option}ly`);
+        this.promises.rejectAll(`TCPTransoprt destoryed ${option}ly`);
+        this.timeouts.clearAll();
+        this.intervals.clearAll();
 
         // (5)
-        this.getTimeouts().clearAllTimeouts();
-
-        // (6)
-        this.getIntervals().clearAllIntervals();
-
-        // (7)
-        this.getContext().getTcpTransports().removeTcpTransport(this);
+        this.context.getTcpTransports().removeTcpTransport(this);
+        this.receiveBuffer.clear();
+        this.pvaSegments = [];
     }
-
-    private destroyAllChannelsSoft = () => {
-        for (let name in this.channels) {
-            let channel = this.channels[name];
-            channel.destroySoft();
-        }
-    };
-
-    private destroyAllChannelsHard = () => {
-        for (let name in this.channels) {
-            let channel = this.channels[name];
-            channel.destroyHard();
-        }
-    };
 
     // ------------------------ message handlers --------------------
 
-
     /**
-     * Handle all the TCP messages.
-     * 
-     * These handlers should only process as little data as possible. 
-     * They should not set any state for any object (e.g. TCPTransoport, Channel, or anything else).
-     * The state change should be explicitly done 
-     * 
-     * Most of the time, these handlers should lift up the blocks somewhere, e.g. in the Channel, by
-     * using Promises.resolve().
-     * 
+     * Handle the data from the server.
+     *
+     * The handlers of the messages should only process as little data as possible. Most of the time they end the waiting of
+     * another function, e.g. in the Channel, by using Promises.resolve().
      */
+    messageHandler(data: Buffer) {
+        if (this.state === TCPTransport_STATES.DESTROYED) {
+            // the socket is still sending its last data
+            return;
+        }
+        this.silentSeconds = 0;
+        const { messages, isCorrupt } = this.receiveBuffer.add(data);
+        this.networkStats.countReceived(data.length, messages.length);
 
-    messageHandler = (msg: Buffer) => {
-        if (this.getProtocol() === "pva") {
-            try {
-                this.pvaMessageHandler(msg);
-            } catch (e) {
-                GlobalMethods.errorLog(e);
+        for (const message of messages) {
+            // a handler may have closed the connection
+            if (this.getState() === TCPTransport_STATES.DESTROYED) {
+                return;
             }
-        } else {
+            this.logMessage(message, "Received TCP");
             try {
-                this.caMessageHandler(msg);
+                if (this.protocol === "pva") {
+                    this.handlePvaMessage(message);
+                } else {
+                    this.handleCaMessage(message);
+                }
             } catch (e) {
+                // the other messages are still good
                 GlobalMethods.errorLog(e);
             }
         }
+
+        if (isCorrupt) {
+            // we cannot find the next message in this stream any more
+            GlobalMethods.errorLog(`Server ${this.key} sent an invalid message header, reconnect.`);
+            this.destroySoft();
+        }
     }
 
-    pvaMessageHandler = (msg: Buffer) => {
+    private logMessage(message: Buffer, direction: string) {
+        printMsg(message, { address: this.serverAddress, port: this.serverPort }, direction);
+    }
 
-        // when we receive a TCP message and the current inactive timers have been running for more than a second , reset the inactive timer
-        // it is not necessary to reset the inactive timer everytime when we receive a TCP message
-        const previousMsgTime = this.recentMsgTime;
-        this.recentMsgTime = Date.now(); // ms
-        const tTimeout = (this.getContext().getEnv("EPICS_CA_TCP_INACTIVE_TIMEOUT") as number) * 1000;
-        const timeoutStartTime = this.getTimeouts().getStartTime("inactiveTimer1"); // Date.now()
-        // if it is not timeout, reset the inactive timers
-        if (this.recentMsgTime - timeoutStartTime > 1 * 1000 && this.recentMsgTime - previousMsgTime < tTimeout) {
-            this.getTimeouts().resetTimeout("inactiveTimer1");
-            this.getTimeouts().resetTimeout("inactiveTimer2");
+    // ---------------------- PVA message handlers ------------------
+
+    private handlePvaMessage(receivedMessage: Buffer) {
+        if (readPvaMessageType(receivedMessage, 0) === PVA_MESSAGE_TYPE.CONTROL) {
+            // control messages may arrive between the segments of another message
+            if (readPvaCommand(receivedMessage, 0) === PVA_COMMANDS.PVA_PROTO_SET_BYTE_ORDER) {
+                this.endian = readPvaEndian(receivedMessage, 0);
+            }
+            return;
+        }
+        const message = this.joinPvaSegments(receivedMessage);
+        if (message === undefined) {
+            return;
         }
 
         setPvaTypesRegistry(this);
-
-        /**
-         * special treatement for PVA_PROTO_SET_BYTE_ORDER, it
-         * 
-         *   (1) set the server's endian for this TCP connection
-         *       all the messages sent to this server must be encoded with this endian
-         * 
-         *   (2) set if decoding should use the endian from the message or from TCP-wide
-         */
-        const firstMessageCommand = readPvaCommand(msg, 0);
-        const firstMessageType = readPvaMessageType(msg, 0);
-        if (firstMessageType === PVA_MESSAGE_TYPE.CONTROL && firstMessageCommand === PVA_COMMANDS.PVA_PROTO_SET_BYTE_ORDER) {
-            this.handle_PVA_PROTO_SET_BYTE_ORDER(msg);
-        }
-
-        // the endian for this TCP connection is already set by above handle_PVA_PROTO_SET_BYTE_ORDER()
-        const endian = this.getEndian(msg, "decoding");
-
-        // if the first message is PVA_PROTO_SET_BYTE_ORDER, we skip 8 bytes as this message cannot
-        // be properly decoded because its payload size does not mean its payload's size
-        const { messages, residualMessage } = splitPvaMessage(Buffer.concat([this.residualMessage, msg]), "tcp", endian);
-        this.residualMessage = residualMessage;
-
-        for (let message of messages) {
-            printMsg(message, { address: this.serverAddress, port: this.serverPort }, "Received TCP");
-        }
-
-        // update network statistics
-        this.caMessagesReceivedInLastSecond = this.caMessagesReceivedInLastSecond + messages.length;
-        this.packetsReceivedInLastSecond = this.packetsReceivedInLastSecond + 1;
-        this.bytesReceivedInLastSecond = this.bytesReceivedInLastSecond + msg.length;
-
-        for (let message of messages) {
-            let command = readPvaCommand(message, 0);
-
-            const messageType = readPvaMessageType(message, 0);
-            if (messageType === PVA_MESSAGE_TYPE.APPLICATION) {
-
-                if (command === PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATION) {
-                    this.handle_PVA_PROTO_CONNECTION_VALIDATION(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATED) {
-                    this.handle_PVA_PROTO_CONNECTION_VALIDATED(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CREATE_CHANNEL) {
-                    this.handle_PVA_PROTO_CREATE_CHANNEL(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_GET) {
-                    this.handle_PVA_PROTO_CHANNEL_GET(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_PUT) {
-                    this.handle_PVA_PROTO_CHANNEL_PUT(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_PUT_GET) {
-                    this.handle_PVA_PROTO_CHANNEL_PUT_GET(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_MONITOR) {
-                    this.handle_PVA_PROTO_CHANNEL_MONITOR(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_ARRAY) {
-                    this.handle_PVA_PROTO_CHANNEL_ARRAY(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_PROCESS) {
-                    this.handle_PVA_PROTO_CHANNEL_PROCESS(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_GET_INTROSPECTION_TYPE) {
-                    this.handle_PVA_PROTO_GET_INTROSPECTION_TYPE(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_MESSAGE) {
-                    this.handle_PVA_PROTO_MESSAGE(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_RPC) {
-                    this.handle_PVA_PROTO_CHANNEL_RPC(message);
-                } else if (command === PVA_COMMANDS.PVA_PROTO_DESTROY_CHANNEL) {
-                    this.handle_PVA_PROTO_DESTROY_CHANNEL(message);
-                }
-            } else {
-                // control messages
-                if (command === PVA_COMMANDS.PVA_PROTO_SET_BYTE_ORDER) {
-                    // do nothing, it is done above
-                }
-            }
-        }
-    };
-
-    handle_PVA_PROTO_SET_BYTE_ORDER = (message: Buffer) => {
         try {
-            const endian = readPvaEndian(message, 0);
-            this.setEndian(endian);
-            if (readUInt32(message, PVA_MSG_HEADER_OFFSETS.payloadSize, endian) === 0) {
-                this.useGlobalEndianForDecoding = true;
-            } else {
-                this.useGlobalEndianForDecoding = false;
+            this.handleCompletePvaMessage(message);
+        } finally {
+            if (isPvaTypeMissing()) {
+                // only a new connection has all types again
+                GlobalMethods.errorLog(`PVA server ${this.key} refers to a type that is not known, reconnect.`);
+                this.destroySoft();
             }
-        } catch (e) {
-            GlobalMethods.errorLog(e);
         }
     }
 
-    handle_PVA_PROTO_DESTROY_CHANNEL = (message: Buffer) => {
-
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelMonitorResponseInit",
-            fields: {
-                clientChannelID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                serverChannelID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(type, message, 8, endian);
-            const channelClientID = data["clientChannelID"];
-            // we don't need to do anything
-            return;
-
-        } catch (e) {
-            // we don't have an IO ID, do nothing
-            GlobalMethods.errorLog(e);
-            return;
-        }
-    }
-
-    handle_PVA_PROTO_CHANNEL_RPC = (message: Buffer) => {
-
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelRPCRequest",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-                // decode status manually, 
-                // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-                let offset = getDecodingDataNewOffset();
-
-                const status = decodeStatus(message, offset, endian);
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (subcommand === 0x08) { // INIT response
-                    if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                        this.getContext().getReadWriteIos().resolveIo(ioID, status);
-                        return;
-                    }
-                } else if (subcommand === 0x00) { // actual response
-                    if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                        const typeResult = {
-                            typeIndex: typeIndexEnum.complex_scalar_variantUnion,
-                        };
-                        const result = decodeData(typeResult, message, offset, endian);
-
-                        // result = {value: ..., type: ...}
-                        this.getContext().getReadWriteIos().resolveIo(ioID, result);
-
-                        return;
-                    }
-                }
-
-                this.getContext().getReadWriteIos().rejectIo(ioID, status);
-                return;
-
-            } catch (e) {
-                GlobalMethods.errorLog(e);
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Error handling PVA_PROTO_CHANNEL_RPC message");
-                return;
-            }
-        } catch (e) {
-            // we don't have an IO ID, do nothing
-            GlobalMethods.errorLog(e);
-            return;
-        }
-    }
-
-    handle_PVA_PROTO_MESSAGE = (message: Buffer) => {
-
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelGetFieldResponse",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                messageType: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                message: { typeIndex: typeIndexEnum.string_scalar },
-            }
-        };
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(type, message, PVA_MSG_HEADER_SIZE, endian);
-            const ioID = data["requestID"];
-            // 0 === info, 1 === warning, 2 === error, 3 === fatal error
-            const msgType = data["messageType"];
-            // human readable string 
-            const msg = data["message"];
-            // todo: how to handle the data
-            GlobalMethods.infoLog("Received message from IOC:", data);
-        } catch (e) {
-            // do nothing
-            GlobalMethods.errorLog(e);
-        }
-
-    }
-
-    handle_PVA_PROTO_GET_INTROSPECTION_TYPE = (message: Buffer) => {
-
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelGetFieldResponse",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                // "status" is here, we need to manually decode it
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, PVA_MSG_HEADER_SIZE, endian);
-            // the subcommand may be 0x08 (INIT) or 0x00 (PROCESS)
-            const ioID = data["requestID"];
-
-            try {
-
-                // decode status manually, 
-                // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    const dataType = decodeType(message, offset, endian);
-                    this.getContext().getReadWriteIos().resolveIo(ioID, dataType);
-                    return;
-                }
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_GET_INSTROPECTION_TYPE message");
-            } catch (e) {
-                // we already have the IO ID, we can reject this IO ID
-                GlobalMethods.errorLog(e);
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_GET_INSTROPECTION_TYPE message");
-                return;
-            }
-        } catch (e) {
-            // we do not have the ioID, do nothing
-            GlobalMethods.errorLog(e);
-            return;
-        }
-    }
-
-    handle_PVA_PROTO_CHANNEL_PROCESS = (message: Buffer) => {
-
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelProcessResponseInit",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, PVA_MSG_HEADER_SIZE, endian);
-            // the subcommand may be 0x08 (INIT) or 0x00 (PROCESS)
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-                // decode status manually, 
-                // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    this.getContext().getReadWriteIos().resolveIo(ioID, status);
-                    return;
-                } else {
-                    this.getContext().getReadWriteIos().rejectIo(ioID, status);
-                }
-            } catch (e) {
-                // we have an IO ID, reject it
-                this.getContext().getReadWriteIos().rejectIo(ioID,
-                    {
-                        type: PVA_STATUS_TYPE.ERROR,
-                        message: "Failed to decode PVA_PROT_CHANNEL_PROCESS message",
-                        callTree: "",
-                    });
-                return;
-            }
-        } catch (e) {
-            // we do not have IO ID, do nothing
-            GlobalMethods.errorLog(e);
-        }
-    }
-
-
-    /**
-     * ! seems like the IOC does not implement the PVA_PROTO_CHANNEL_ARRAY
-     * 
-     * ! the reply of the INIT says "Not Implemented"
-     */
-    handle_PVA_PROTO_CHANNEL_ARRAY = (message: Buffer) => {
-
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelMonitorResponseInit",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-                // for INIT request (0x08), this is the location of pv structure types for monitor
-                // for actual request (0x00), this is the location of (a) changed BitSets and (b) pv structure data (the real data) and (c) overrun bitsets
-            }
-        }
-
-        try {
-
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-
-                // decode status manually, 
-                // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    if (subcommand === 0x08) { // INIT response
-
-                        // get the type of the pv structure (the type of the data)
-                        const pvStructureType = decodeType(message, offset, endian);
-                        // here we are decoding a type, we we have to use getDecodingTypeNewOffset()
-                        offset = getDecodingTypeNewOffset()
-
-                        const channel = this.getContext().getReadWriteIos().getChannel(ioID);
-                        if (channel !== undefined) {
-                            // channel.setPvaGETDataStructureType(pvStructureType);
-                            // channel.setPvaPUTDataStructureType(pvStructureType);
-                        }
-
-                        this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureType);
-                        return;
-                    } else if (subcommand === 0x40) { // GET response
-                        const channel = this.getContext().getReadWriteIos().getChannel(ioID);
-                        if (channel !== undefined) {
-                            // ! is this the same as the GET data type, or a different data type??
-                            // const pvStructureType = channel.getPvaGETDataStructureType();
-                            // const pvStructureData = decodeData(pvStructureType, message, offset, endian);
-                            // this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureData);
-                            return;
-                        }
-                    }
-                }
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_ARRAY message");
-                return;
-            } catch (e) {
-                // we have an IO ID, reject it
-                GlobalMethods.errorLog(e);
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_ARRAY message");
-                return;
-            }
-        } catch (e) {
-            // we do not have the ioID, do nothing
-            GlobalMethods.errorLog(e);
-            return;
-        }
-
-    }
-
-
-    handle_PVA_PROTO_CHANNEL_MONITOR = (message: Buffer) => {
-
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelMonitorResponseInit",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-                // for INIT request (0x08), this is the location of pv structure types for monitor
-                // for actual request (0x00), this is the location of (a) changed BitSets and (b) pv structure data (the real data) and (c) overrun bitsets
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const subscriptionId = data["requestID"];
-
-            // decode status manually, 
-            // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-            let offset = getDecodingDataNewOffset();
-
-            let monitor = this.getMonitor(subscriptionId);
-
-            if (monitor === undefined) {
-                return;
-            }
-
-            if (subcommand === 0x08) { // INIT
-                try {
-                    const status = decodeStatus(message, offset, endian);
-                    offset = getDecodingDataNewOffset(); // position after the status
-
-                    if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-
-                        try {
-                            // get the type of the pv structure (the type of the data)
-                            const pvStructureType = decodeType(message, offset, endian);
-                            monitor.getPromises().resolve("PVA_PROTO_CHANNEL_MONITOR_INIT", pvStructureType);
-                            return;
-
-                        } catch (e) {
-                            GlobalMethods.errorLog(e);
-                            monitor.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR_INIT", `${e}`);
-                            return;
-                        }
-                    } else {
-                        monitor.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR_INIT", status);
-                        return;
-                    }
-                } catch (e) {
-                    // failed to decode Status
-                    GlobalMethods.errorLog(e);
-                    monitor.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR_INIT", "Error decoding PVA_PROTO_CHANNEL_MONITOR INIT message");
-                    return;
-                }
-
-            } else if (subcommand === 0x00) { // no Status
-
-                try {
-                    // changed bitsets
-                    const changedBitSets = decodeBitSets(message, offset, endian);
-                    offset = getDecodingDataNewOffset(); // position after the bitsets
-                    // decode and process data
-                    // use the monitor's type, not the channel's type
-                    const reducedType = reduceStructTypeWithBitSets(monitor.getPvaType(), changedBitSets, true);
-                    const data = decodeData(reducedType, message, offset, endian);
-                    // set the pvaData in Channel, the monitor does not keep any data
-                    monitor.setPvaData(data);
-
-                    // todo: overrun bitset, what is it?
-
-                    if (monitor.getState() === ChannelMonitor_STATES.SUBSCRIBING) {
-                        // this is a subscribe message
-                        monitor.getPromises().resolve("PVA_PROTO_CHANNEL_MONITOR", "");
-                    }
-
-                    if (monitor.getState() === ChannelMonitor_STATES.PAUSED) {
-                        // this is a resume message
-                        monitor.setState(ChannelMonitor_STATES.SUBSCRIBED);
-                    }
-
-                    const listener = monitor.getListener();
-                    if (listener !== undefined) {
-                        listener(monitor);
-                    }
-
-                    return;
-                } catch (e) {
-                    if (monitor.getState() === ChannelMonitor_STATES.SUBSCRIBING) {
-                        monitor.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR", `${e}`);
-                    } else {
-                        // do nothing if we are already monitoring
-                        GlobalMethods.errorLog(e);
-                    }
-                }
-            }
-        } catch (e) {
-            // we do not have the ChannelMonitor object, do nothing
-            GlobalMethods.errorLog(e);
-            return;
+    private handleCompletePvaMessage(message: Buffer) {
+        const command: PVA_COMMANDS = readPvaCommand(message, 0);
+        switch (command) {
+            case PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATION:
+                this.handle_PVA_PROTO_CONNECTION_VALIDATION(message);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_CONNECTION_VALIDATED:
+                this.handle_PVA_PROTO_CONNECTION_VALIDATED(message);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_CREATE_CHANNEL:
+                this.handle_PVA_PROTO_CREATE_CHANNEL(message);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_DESTROY_CHANNEL:
+                this.handle_PVA_PROTO_DESTROY_CHANNEL(message);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_CHANNEL_GET:
+            case PVA_COMMANDS.PVA_PROTO_CHANNEL_PUT:
+            case PVA_COMMANDS.PVA_PROTO_GET_INTROSPECTION_TYPE:
+                this.handlePvaReply(message, command);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_CHANNEL_MONITOR:
+                this.handle_PVA_PROTO_CHANNEL_MONITOR(message);
+                break;
+            case PVA_COMMANDS.PVA_PROTO_MESSAGE:
+                GlobalMethods.infoLog("Received message from IOC:", decodeData(type_pvaMessage, message, PVA_MSG_HEADER_SIZE, readPvaEndian(message, 0)));
+                break;
         }
     }
 
     /**
-     * ! it always returns "pv requst invalid" error
+     * Put the segments of a PVA message together. The servers of EPICS base split arrays of 64 kB and more.
+     *
+     * @returns the complete message, or undefined if there are more segments to come
      */
-    handle_PVA_PROTO_CHANNEL_PUT_GET = (message: Buffer) => {
+    private joinPvaSegments(message: Buffer): Buffer | undefined {
+        const segmentType = readPvaSegmentation(message, 0);
+        const firstSegment = this.pvaSegments[0];
+        const isContinuation = segmentType === PVA_MESSAGE_SEGMENT_TYPE.MIDDLE || segmentType === PVA_MESSAGE_SEGMENT_TYPE.LAST;
 
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelGetResponse",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-                // for INIT request (0x08), this is the location of pv structure types: PUT and GET
-                // for actual request (0x00), this is the location of (a) changed BitSets and (b) pv structure data (the real data)
-            }
+        if (isContinuation !== (firstSegment !== undefined) ||
+            (isContinuation && readPvaCommand(message, 0) !== readPvaCommand(firstSegment, 0))) {
+            GlobalMethods.errorLog(`PVA server ${this.key} sent the segments of a message in a wrong order, reconnect.`);
+            this.destroySoft();
+            return undefined;
+        }
+        if (segmentType === PVA_MESSAGE_SEGMENT_TYPE.NOT_SEGMENT) {
+            return message;
         }
 
-        try {
-
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-
-                // decode status manually, 
-                // Status is decoded as a data, so we need to getDecodingDataNewOffset()
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    if (subcommand === 0x08) { // PUT_GET INIT
-                        // get the type of the pv structure (the type of the data)
-                        const pvStructureType = decodeType(message, offset, endian);
-                        this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureType)
-                        return;
-                    } else if (subcommand === 0x00) {
-                        // I don't know what is it for, but seems like it is a size + some data, 
-                        // let's simply decode it as a bitsets
-                        decodeBitSets(message, offset, endian);
-                        offset = getDecodingDataNewOffset(); // position after the status
-
-                        this.getContext().getReadWriteIos().resolveIo(ioID, {
-                            message: message,
-                            pvStructureDataOffset: offset,
-                            endian: endian,
-                        });
-                        return;
-
-                    } else if (subcommand === 0x40) {
-                    }
-                } else {
-                    this.getContext().getReadWriteIos().rejectIo(ioID, status);
-                    return;
-                }
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_PUT_GET reply message");
-                return;
-
-            } catch (e) {
-                // we have an IO ID, reject it
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_PUT_GET reply message");
-                GlobalMethods.errorLog(e);
-                return;
-            }
-        } catch (e) {
-            // we do not have an IO ID, do nothing
-            GlobalMethods.errorLog(e);
-            return;
+        this.pvaSegmentsSize = (isContinuation ? this.pvaSegmentsSize : 0) + message.length - PVA_MSG_HEADER_SIZE;
+        if (this.pvaSegmentsSize > MAX_PAYLOAD_SIZE) {
+            GlobalMethods.errorLog(`PVA server ${this.key} sent a message that is too large, reconnect.`);
+            this.destroySoft();
+            return undefined;
         }
+        this.pvaSegments.push(message);
+        if (segmentType !== PVA_MESSAGE_SEGMENT_TYPE.LAST) {
+            return undefined;
+        }
+
+        // the header of the first segment, without the segment bits, for the payloads of all segments
+        const header = Buffer.from(firstSegment.subarray(0, PVA_MSG_HEADER_SIZE));
+        header[PVA_MSG_HEADER_OFFSETS.flags] = header[PVA_MSG_HEADER_OFFSETS.flags] & ~0x30;
+        const payloads = this.pvaSegments.map((segment) => segment.subarray(PVA_MSG_HEADER_SIZE));
+        setPayloadSizeInPvaHeader(header, this.pvaSegmentsSize, readPvaEndian(header, 0));
+        this.pvaSegments = [];
+        return Buffer.concat([header, ...payloads], PVA_MSG_HEADER_SIZE + this.pvaSegmentsSize);
     }
 
-
-    handle_PVA_PROTO_CHANNEL_PUT = (message: Buffer) => {
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelGetResponse",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is here, we need to manually decode it
-                // for INIT request (0x08), this is the location of pv structure type
-                // for actual request (0x00), this is the location of (a) changed BitSets and (b) pv structure data (the real data)
-                // for get-put request (0x40), this is the location of last PUT value
-            }
-        }
-
+    private handle_PVA_PROTO_CONNECTION_VALIDATION(message: Buffer) {
         try {
-
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-
-                // decode status manually
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    if (subcommand === 0x08) { // PUT INIT
-                        // get the type of the pv structure (the type of the data)
-                        const pvStructureType = decodeType(message, offset, endian);
-                        this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureType)
-                        return;
-                    } else if (subcommand === 0x00) { // PUT
-                        this.getContext().getReadWriteIos().resolveIo(ioID, status);
-                        return;
-                    } else if (subcommand === 0x40) { // GET-THE-LAST-PUT
-                        // I don't know what is it for, but seems like it is a size + some data, 
-                        // let's simply decode it as a bitsets
-                        decodeBitSets(message, offset, endian);
-                        offset = getDecodingDataNewOffset(); // position after the status
-
-                        this.getContext().getReadWriteIos().resolveIo(ioID, {
-                            message: message,
-                            pvStructureDataOffset: offset,
-                            endian: endian,
-                        });
-                    }
-                } else {
-                    this.getContext().getReadWriteIos().rejectIo(ioID, status);
-                    return;
-                }
-
-                GlobalMethods.errorLog("Failed to decode PVA_PROTO_CHANNEL_PUT message");
-                this.getContext().getReadWriteIos().rejectIo(ioID, {
-                    type: PVA_STATUS_TYPE.ERROR,
-                    message: "Failed to decode PVA_PROTO_CHANNEL_PUT message",
-                    callTree: "",
-                });
-                return;
-
-            } catch (e) {
-                GlobalMethods.errorLog(e);
-                this.getContext().getReadWriteIos().rejectIo(ioID, {
-                    type: PVA_STATUS_TYPE.ERROR,
-                    message: `${e}`,
-                    callTree: "",
-                });
-                return;
-            }
-        } catch (e) {
-            // we don't have the IO ID, do nothing
-            GlobalMethods.errorLog(e);
-        }
-    }
-
-
-    handle_PVA_PROTO_CHANNEL_GET = (message: Buffer) => {
-        // the type before the status, then the PV structure
-        const typeCommon = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "channelGetResponse",
-            fields: {
-                requestID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                subcommand: { typeIndex: typeIndexEnum.integer_scalar_unsignedByte },
-                // "status" is manually decoded
-                // for init request (0x08), this is the location of pv structure type
-                // for actual request (0x40), this is the location of (a) changed BitSets and (b) pv structure data (the real data)
-            }
-        }
-
-        try {
-
-            const endian = this.getEndian(message, "decoding");
-            const data = decodeData(typeCommon, message, 8, endian);
-            const subcommand = data["subcommand"];
-            const ioID = data["requestID"];
-
-            try {
-                // decode status manually
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                offset = getDecodingDataNewOffset(); // position after the status
-                if (status["type"] === 0xff || status["type"] === 0x00 || status["type"] === 0x01) {
-                    if (subcommand === 0x08) { // INIT
-                        // get the type of the requrested pv structure (the type of the data)
-                        const pvStructureType = decodeType(message, offset, endian);
-                        // resolve to pvStructureType 
-                        this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureType);
-                        return;
-                    } else if (subcommand === 0x40) {
-                        // get changed BitSets
-                        const changedBitSets = decodeBitSets(message, offset, endian);
-                        offset = getDecodingDataNewOffset();
-
-                        this.getContext().getReadWriteIos().resolveIo(ioID, {
-                            changedBitSets: changedBitSets,
-                            message: message,
-                            pvStructureDataOffset: offset,
-                            endian: endian,
-                        });
-                        return;
-
-
-                        // get the pv structure data, this data's type is obtained in above 0x08 subcommand
-                        // const channel = this.getContext().getReadWriteIos().getChannel(ioID);
-                        // if (channel !== undefined) {
-                        //     const pvStructureType = channel.getPvaGETDataStructureType();
-                        //     const reducedPvStructureType = reduceStructTypeWithBitSets(pvStructureType, changedBitSets, true);
-
-                        //     const pvStructureData = decodeData(reducedPvStructureType, message, offset, endian);
-                        //     this.getContext().getReadWriteIos().resolveIo(ioID, pvStructureData);
-                        //     return;
-                        // }
-                    }
-                }
-
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_GET reply message");
-            } catch (e) {
-                GlobalMethods.errorLog(e);
-                // we have the IO ID, reject it
-                this.getContext().getReadWriteIos().rejectIo(ioID, "Failed to parse PVA_PROTO_CHANNEL_GET reply message");
-                return;
-            }
-        } catch (e) {
-            // we don't have the IO ID, do nothing
-            GlobalMethods.errorLog(e);
-        }
-    }
-
-    handle_PVA_PROTO_CONNECTION_VALIDATION = async (message: Buffer) => {
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "connectionValidationRequest",
-            fields: {
-                serverreceiveBufferSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                serverIntrospectionRegistryMaxSize: { typeIndex: typeIndexEnum.integer_scalar_unsignedShort },
-                authNZ: { typeIndex: typeIndexEnum.string_variableSizeArray },
-            }
-        }
-
-        try {
-            const endian = this.getEndian(message, "decoding");
-
-            const data = decodeData(type, message, PVA_MSG_HEADER_SIZE, endian);
-
+            const data = decodeData(type_connectionValidation, message, PVA_MSG_HEADER_SIZE, readPvaEndian(message, 0));
+            this.pvaAuthenticationMethods = data["authNZ"];
             this.promises.resolve("PVA_PROTO_CONNECTION_VALIDATION", "");
         } catch (e) {
-            GlobalMethods.errorLog(e);
-            this.promises.reject("PVA_PROTO_CONNECTION_VALIDATION", "Error decoding PVA_PROTO_CONNECTION_VALIDATION message");
-            return;
+            this.promises.reject("PVA_PROTO_CONNECTION_VALIDATION", e);
+            throw e;
         }
     }
 
-    handle_PVA_PROTO_CONNECTION_VALIDATED = async (message: Buffer) => {
-
+    private handle_PVA_PROTO_CONNECTION_VALIDATED(message: Buffer) {
         try {
-            const endian = this.getEndian(message, "decoding");
-
-            const status = decodeStatus(message, PVA_MSG_HEADER_SIZE, endian);
-
-            if (status["type"] === 0x00 || status["type"] === 0x01 || status["type"] === 0xff) {
-                this.promises.resolve("PVA_PROTO_CONNECTION_VALIDATED", "OK|WARNING");
-            } else {
-                this.promises.reject("PVA_PROTO_CONNECTION_VALIDATED", status["message"]);
+            const status = decodeStatus(message, PVA_MSG_HEADER_SIZE, readPvaEndian(message, 0));
+            if (!isSuccess(status)) {
+                // PVXS goes on, too: the server may still allow everything that does not need a known user
+                GlobalMethods.errorLog(`PVA server ${this.key} does not accept our user name, continue without it.`, status);
             }
+            this.promises.resolve("PVA_PROTO_CONNECTION_VALIDATED", "");
         } catch (e) {
-            GlobalMethods.errorLog(e);
-            this.promises.reject("PVA_PROTO_CONNECTION_VALIDATED", "Error decoding PVA_PROTO_CONNECTION_VALIDATED message");
+            this.promises.reject("PVA_PROTO_CONNECTION_VALIDATED", e);
+            throw e;
         }
     }
 
-    handle_PVA_PROTO_CREATE_CHANNEL = (message: Buffer) => {
-        const type = {
-            typeIndex: typeIndexEnum.complex_scalar_structure,
-            name: "createChannelResponse",
-            fields: {
-                clientChannelID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                serverChannelID: { typeIndex: typeIndexEnum.integer_scalar_unsignedInt },
-                // "status" is decoded manually
-                // there is no access right 
-            }
-        }
-
+    private handle_PVA_PROTO_CREATE_CHANNEL(message: Buffer) {
+        const endian = readPvaEndian(message, 0);
+        const channelClientID = readUInt32(message, PVA_MSG_HEADER_SIZE, endian);
+        const channelServerID = readUInt32(message, PVA_MSG_HEADER_SIZE + 4, endian);
+        const channel = this.getChannelBeingCreated(channelClientID);
         try {
-
-            const endian = this.getEndian(message, "decoding");
-            // const payloadSize = readUInt32(message, 4, endian);
-            const data = decodeData(type, message, PVA_MSG_HEADER_SIZE, endian);
-            const channelClientID = data["clientChannelID"];
-            const channelServerID = data["serverChannelID"];
-            const channel = this.getContext().getChannel(channelClientID, "pva");
+            const status = decodeStatus(message, PVA_MSG_HEADER_SIZE + 8, endian);
             if (channel === undefined) {
-                return;
-            }
-
-            try {
-                // manually decode status
-                let offset = getDecodingDataNewOffset();
-                const status = decodeStatus(message, offset, endian);
-
-                channel.setChannelServerID(channelServerID);
-
-                if (status["type"] === 0x00 || status["type"] === 0x01 || status["type"] === 0xff) {
-                    channel.getPromises().resolve("PVA_PROTO_CREATE_CHANNEL", "OK|WARNING");
-                    return;
+                if (isSuccess(status) && this.isAbandonedChannel(channelClientID, channelServerID)) {
+                    this.send_PVA_PROTO_DESTROY_CHANNEL(channelServerID, channelClientID);
                 }
-                channel.getPromises().reject("PVA_PROTO_CREATE_CHANNEL", "PVA_PROTO_CREATE_CHANNEL status error");
-            } catch (e) {
-                GlobalMethods.errorLog(e);
-                channel.getPromises().reject("PVA_PROTO_CREATE_CHANNEL", "Error decoding PVA_PROTO_CREATE_CHANNEL message");
-                return;
+            } else if (isSuccess(status)) {
+                channel.setChannelServerID(channelServerID);
+                channel.getPromises().resolve("CREATE_CHANNEL", "");
+            } else {
+                GlobalMethods.infoLog(`PVA server ${this.key} refused to create channel ${channel.getName()}:`, status);
+                this.handleChannelDeletedByServer(channel);
             }
         } catch (e) {
-            GlobalMethods.errorLog(e);
+            channel?.getPromises().reject("CREATE_CHANNEL", e);
+            throw e;
         }
-
-    }
-
-    caMessageHandler = (msg: Buffer) => {
-        // when we receive a TCP message and the current inactive timers have been running for more than a second , reset the inactive timer
-        // it is not necessary to reset the inactive timer everytime when we receive a TCP message
-        const previousMsgTime = this.recentMsgTime;
-        this.recentMsgTime = Date.now(); // ms
-        const tTimeout = (this.getContext().getEnv("EPICS_CA_TCP_INACTIVE_TIMEOUT") as number) * 1000;
-        const timeoutStartTime = this.getTimeouts().getStartTime("inactiveTimer1"); // Date.now()
-        // if it is not timeout, reset the inactive timers
-        if (this.recentMsgTime - timeoutStartTime > 1 * 1000 && this.recentMsgTime - previousMsgTime < tTimeout) {
-            this.getTimeouts().resetTimeout("inactiveTimer1");
-            this.getTimeouts().resetTimeout("inactiveTimer2");
-        }
-
-        const { messages, residualMessage } = splitCaMessage(Buffer.concat([this.residualMessage, msg]));
-        this.residualMessage = residualMessage;
-
-        for (let message of messages) {
-            printMsg(message, { address: this.serverAddress, port: this.serverPort }, "Received TCP");
-        }
-
-        // update network statistics
-        this.caMessagesReceivedInLastSecond = this.caMessagesReceivedInLastSecond + messages.length;
-        this.packetsReceivedInLastSecond = this.packetsReceivedInLastSecond + 1;
-        this.bytesReceivedInLastSecond = this.bytesReceivedInLastSecond + msg.length;
-
-        for (let message of messages) {
-            let command = message.readUInt16BE(0);
-            if (command === CA_COMMANDS.CA_PROTO_VERSION) {
-                // 0x00
-                this.handle_CA_PROTO_VERSION(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_ACCESS_RIGHTS) {
-                // 0x16
-                this.handle_CA_PROTO_ACCESS_RIGHTS(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_CREATE_CHAN) {
-                // reply for 0x12
-                this.handle_CA_PROTO_CREATE_CHAN(message);
-            }
-            //todo: review logic
-            else if (command === CA_COMMANDS.CA_PROTO_WRITE_NOTIFY) {
-                // 0x13
-                this.handle_CA_PROTO_WRITE_NOTIFY(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_READ_NOTIFY) {
-                // 0x0f
-                this.handle_CA_PROTO_READ_NOTIFY(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_EVENT_ADD) {
-                // 0x01
-                this.handle_CA_PROTO_EVENT_ADD(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_CLEAR_CHANNEL) {
-                // 0x0c
-                this.handle_CA_PROTO_CLEAR_CHANNEL(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_ECHO) {
-                // 0x17
-                this.handle_CA_PROTO_ECHO(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_ERROR) {
-                // 0x0b
-                this.handle_CA_PROTO_ERROR(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_SERVER_DISCONN) {
-                // 0x1b, destroy channel, not TCP
-                this.handle_CA_PROTO_SERVER_DISCONN(message);
-            } else if (command === CA_COMMANDS.CA_PROTO_CREATE_CH_FAIL) {
-                // 0x1a
-                this.handle_CA_PROTO_CREATE_CH_FAIL(message);
-            }
-        }
-    };
-
-    private handle_CA_PROTO_VERSION(message: Buffer) {
-        this.promises.resolve("CA_PROTO_VERSION", "TCPTransport initialization finished");
     }
 
     /**
-     * 
-     * for old CA protocol (<=11), the server does not respond CA_PROTO_VERSION or send a CA_PROTO_VERSION reply,
-     * its first TCP message is CA_PROTO_ACCESS_RIGHTS, which is sent out upon receiving CA_PROTO_CREATE_CHAN
-     * So, in here we resolve CA_PROTO_VERSION using this message.
-     * See TCPTransoport.handShakeWithIoc() and Context.createChannel() for details
+     * The server closes a channel, e.g. a gateway that has lost the PV. The TCP connection stays open.
+     *
+     * It is also the reply to our own PVA_PROTO_DESTROY_CHANNEL. In this case the channel is destroyed already, or it is
+     * created again and has another server ID.
      */
-    private handle_CA_PROTO_ACCESS_RIGHTS(message: Buffer) {
-        this.promises.resolve("CA_PROTO_VERSION", "TCPTransport initialization finished");
+    private handle_PVA_PROTO_DESTROY_CHANNEL(message: Buffer) {
+        const endian = readPvaEndian(message, 0);
+        // the ID of the server is the first one, unlike in PVA_PROTO_CREATE_CHANNEL
+        const channelServerID = readUInt32(message, PVA_MSG_HEADER_SIZE, endian);
+        const channelClientID = readUInt32(message, PVA_MSG_HEADER_SIZE + 4, endian);
+        const channel = this.context.getChannelByClientID(channelClientID, "pva");
+        if (channel?.getTcpTransport() === this && channel.getChannelServerID() === channelServerID) {
+            this.handleChannelDeletedByServer(channel);
+        }
+    }
 
-        let channelClientID = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter1);
-        let accessRight = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter2);
-        let channel = this.context.getResolvedChannelsByClientID()[channelClientID];
-        if (channel !== undefined) {
-            if (accessRight in Channel_ACCESS_RIGHTS) {
-                channel.setAccessRight(accessRight);
-                GlobalMethods.infoLog(`Channel "${channel.getName()}" has access right "${channel.getAccessRight()}"`);
+    /**
+     * Reply to a GET, PUT or GET_FIELD request.
+     *
+     * GET and PUT consist of two requests with the same ID: INIT, whose reply is the type of the data, and then the operation
+     * itself. GET_FIELD has no subcommand, its reply is a type, too.
+     */
+    private handlePvaReply(message: Buffer, command: PVA_COMMANDS) {
+        const endian = readPvaEndian(message, 0);
+        const ios = this.context.getReadWriteIos();
+        const ioID = readUInt32(message, PVA_MSG_HEADER_SIZE, endian);
+        const hasSubcommand = command !== PVA_COMMANDS.PVA_PROTO_GET_INTROSPECTION_TYPE;
+        const isTypeReply = !hasSubcommand || (message[PVA_MSG_HEADER_SIZE + 4] & PVA_SUBCOMMAND_INIT) !== 0;
+        try {
+            const status = decodeStatus(message, PVA_MSG_HEADER_SIZE + (hasSubcommand ? 5 : 4), endian);
+            const offset = getDecodingDataNewOffset();
+            if (!isSuccess(status)) {
+                ios.rejectIo(ioID, status);
+            } else if (isTypeReply) {
+                ios.resolveIo(ioID, decodeType(message, offset, endian));
+            } else if (command === PVA_COMMANDS.PVA_PROTO_CHANNEL_PUT) {
+                ios.resolveIo(ioID, status);
             } else {
-                GlobalMethods.infoLog(`CA_PROTO_ACCESS_RIGHTS for channel ${channel.getName()} returns an illegal access right value ${accessRight}`);
+                // The data has the type of the INIT reply, but only with the fields in this list.
+                const changedBitSets = decodeBitSets(message, offset, endian);
+                ios.resolveIo(ioID, { changedBitSets, message, offset: getDecodingDataNewOffset(), endian });
             }
+        } catch (e) {
+            ios.rejectIo(ioID, e);
+            throw e;
+        }
+    }
+
+    private handle_PVA_PROTO_CHANNEL_MONITOR(message: Buffer) {
+        const endian = readPvaEndian(message, 0);
+        const monitor = this.getMonitor(readUInt32(message, PVA_MSG_HEADER_SIZE, endian));
+        const subcommand = message[PVA_MSG_HEADER_SIZE + 4];
+        const offset = PVA_MSG_HEADER_SIZE + 5;
+
+        if (subcommand & PVA_SUBCOMMAND_INIT) {
+            this.handlePvaMonitorType(monitor, message, offset, endian);
+        } else if (monitor !== undefined && (subcommand & PVA_SUBCOMMAND_LAST)) {
+            this.handlePvaMonitorEnd(monitor, message, offset, endian);
+        } else if (monitor !== undefined) {
+            this.updatePvaMonitor(monitor, message, offset, endian);
+        }
+    }
+
+    /**
+     * Decode the type also when the monitor was closed meanwhile: the server may define a type only once, and refer to it
+     * in later messages by its ID.
+     */
+    private handlePvaMonitorType(monitor: ChannelMonitor | undefined, message: Buffer, offset: number, endian: ENDIAN) {
+        try {
+            const status = decodeStatus(message, offset, endian);
+            if (isSuccess(status)) {
+                const type = decodeType(message, getDecodingDataNewOffset(), endian);
+                monitor?.getPromises().resolve("PVA_PROTO_CHANNEL_MONITOR_INIT", type);
+            } else {
+                monitor?.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR_INIT", status);
+            }
+        } catch (e) {
+            monitor?.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR_INIT", e);
+            throw e;
+        }
+    }
+
+    /**
+     * The server ends this subscription, or reports an error for it. The status comes before the optional last data.
+     */
+    private handlePvaMonitorEnd(monitor: ChannelMonitor, message: Buffer, offset: number, endian: ENDIAN) {
+        try {
+            const status = decodeStatus(message, offset, endian);
+            GlobalMethods.errorLog(`PVA server ${this.key} ended the subscription of ${monitor.getChannel().getName()}`, status);
+            const dataOffset = getDecodingDataNewOffset();
+            if (dataOffset < message.length) {
+                this.updatePvaMonitor(monitor, message, dataOffset, endian);
+            }
+        } finally {
+            // there will be no more updates, the last value must not look like a live one
+            monitor.restart();
+        }
+    }
+
+    /**
+     * The message contains the numbers of the changed fields and their values, and after that the numbers of the fields that have
+     * changed several times since the last message, because the client was too slow.
+     */
+    private updatePvaMonitor(monitor: ChannelMonitor, message: Buffer, offset: number, endian: ENDIAN) {
+        try {
+            const changedBitSets = decodeBitSets(message, offset, endian);
+            const dataOffset = getDecodingDataNewOffset();
+            // use the monitor's type, not the channel's type
+            const reducedType = reduceStructTypeWithBitSets(monitor.getPvaType(), changedBitSets);
+            const data = decodeData(reducedType, message, dataOffset, endian);
+            const overrunBitSets = decodeBitSets(message, getDecodingDataNewOffset(), endian);
+            monitor.setPvaData(data, overrunBitSets.length === 0 ? undefined : reduceStructTypeWithBitSets(monitor.getPvaType(), overrunBitSets));
+        } catch (e) {
+            if (monitor.getPromises().get("PVA_PROTO_CHANNEL_MONITOR") !== undefined) {
+                monitor.getPromises().reject("PVA_PROTO_CHANNEL_MONITOR", e);
+            } else {
+                // The server sends only what changes. Without this update the present value would stay wrong.
+                monitor.restart();
+            }
+            throw e;
+        }
+        monitor.getPromises().resolve("PVA_PROTO_CHANNEL_MONITOR", "");
+        monitor.getListener()?.(monitor);
+    }
+
+    // ---------------- created and deleted channels ----------------
+
+    /**
+     * The server deleted or refused a channel. Search it again after a while: the PV may come back, on this or another server.
+     */
+    private handleChannelDeletedByServer(channel: Channel) {
+        // the server does not know this ID any more, do not ask it to delete the channel again
+        channel.setChannelServerID(NO_CHANNEL_SERVER_ID);
+        channel.destroySoft(REFUSED_CHANNEL_DELAY);
+    }
+
+    /**
+     * Get the channel that waits for the reply of its CA_PROTO_CREATE_CHAN or PVA_PROTO_CREATE_CHANNEL message from this server.
+     *
+     * It is undefined if the channel was closed in the meantime.
+     */
+    private getChannelBeingCreated(channelClientID: number): Channel | undefined {
+        const channel = this.context.getChannelByClientID(channelClientID, this.protocol);
+        return channel?.getTcpTransport() === this && channel.getState() === Channel_STATES.RESOLVED ? channel : undefined;
+    }
+
+    /**
+     * If the server has created a channel that nobody waits for any more. It must be deleted on the server, otherwise it stays
+     * there as long as the TCP connection. A reply that is received twice must not delete the channel in use.
+     */
+    private isAbandonedChannel(channelClientID: number, channelServerID: number): boolean {
+        const channel = this.context.getChannelByClientID(channelClientID, this.protocol);
+        return channel?.getTcpTransport() !== this || channel.getChannelServerID() !== channelServerID;
+    }
+
+    // ---------------------- CA message handlers -------------------
+
+    private handleCaMessage(message: Buffer) {
+        const { command, dataCount } = readCaHeader(message);
+        switch (command) {
+            case CA_COMMANDS.CA_PROTO_VERSION:
+                this.serverCaMinorVersion = dataCount;
+                this.promises.resolve("CA_PROTO_VERSION", "");
+                break;
+            case CA_COMMANDS.CA_PROTO_ACCESS_RIGHTS:
+                this.handle_CA_PROTO_ACCESS_RIGHTS(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_CREATE_CHAN:
+                this.handle_CA_PROTO_CREATE_CHAN(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_WRITE_NOTIFY:
+                this.handle_CA_PROTO_WRITE_NOTIFY(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_READ_NOTIFY:
+                this.handle_CA_PROTO_READ_NOTIFY(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_EVENT_ADD:
+                this.handle_CA_PROTO_EVENT_ADD(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_ERROR:
+                this.handle_CA_PROTO_ERROR(message);
+                break;
+            case CA_COMMANDS.CA_PROTO_SERVER_DISCONN:
+            case CA_COMMANDS.CA_PROTO_CREATE_CH_FAIL:
+                this.handleCaChannelDeleted(message);
+                break;
+        }
+    }
+
+    private handle_CA_PROTO_ACCESS_RIGHTS(message: Buffer) {
+        const { parameter1: channelClientID, parameter2: accessRight } = readCaHeader(message);
+        const channel = this.context.getChannelByClientID(channelClientID, "ca");
+        if (channel?.getTcpTransport() !== this) {
+            // the channel was closed in the meantime
+            return;
+        }
+        if (accessRight in Channel_ACCESS_RIGHTS) {
+            GlobalMethods.infoLog(`Channel "${channel.getName()}" has access right "${Channel_ACCESS_RIGHTS[accessRight]}"`);
+            channel.setAccessRight(accessRight);
         } else {
-            GlobalMethods.errorLog(`Channel with client ID ${channelClientID} not found`);
+            GlobalMethods.infoLog(`CA_PROTO_ACCESS_RIGHTS for channel ${channel.getName()} returns an illegal access right value ${accessRight}`);
         }
     }
 
     private handle_CA_PROTO_CREATE_CHAN(message: Buffer) {
-        const headerInfo = readCaHeader(message, 0);
-        const dbrType = headerInfo.dataType;
-        const channelClientID = headerInfo.parameter1;
-        const channelServerID = headerInfo.parameter2;
-        const dataCount = headerInfo.dataCount;
+        // an old server (CA <= 4.11) does not reply to CA_PROTO_VERSION, this is the end of the handshake with it
+        this.promises.resolve("CA_PROTO_VERSION", "");
 
-        let channel = this.context.getResolvedChannelsByClientID()[channelClientID];
+        const { dataType: dbrType, dataCount, parameter1: channelClientID, parameter2: channelServerID } = readCaHeader(message);
+        const channel = this.getChannelBeingCreated(channelClientID);
         if (channel !== undefined) {
             channel.setChannelServerID(channelServerID);
-            // set the intrinsic DBR value count
+            // the intrinsic value count and DBR type
             channel.setValueCount(dataCount);
-            // set the intrinsic DBR type
             channel.setDbrType(dbrType);
-            // lift blocking in Channel.create() method
-            channel.getPromises().resolve("CA_PROTO_CREATE_CHAN", message);
+            channel.getPromises().resolve("CREATE_CHANNEL", "");
+        } else if (this.isAbandonedChannel(channelClientID, channelServerID)) {
+            this.send_CA_PROTO_CLEAR_CHANNEL(channelServerID, channelClientID);
+        }
+    }
 
-            GlobalMethods.infoLog(`Channel "${channel.getName()}" has intrinsic DBR type "${channel.getDbrTypeStr()}"`);
-        } else {
-            // ignore this message
+    /**
+     * The server deleted the channel, e.g. a gateway that has lost the PV, or it replied to the search but cannot create the
+     * channel. The TCP connection stays open.
+     */
+    private handleCaChannelDeleted(message: Buffer) {
+        const channel = this.context.getChannelByClientID(readCaHeader(message).parameter1, "ca");
+        if (channel?.getTcpTransport() === this) {
+            this.handleChannelDeletedByServer(channel);
         }
     }
 
     private handle_CA_PROTO_WRITE_NOTIFY(message: Buffer) {
-        let statusCode = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter1);
-        let ioID = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter2);
-        this.context.getReadWriteIos().resolveIo(ioID, statusCode);
+        const { parameter1: ecaCode, parameter2: ioID } = readCaHeader(message);
+        this.context.getReadWriteIos().resolveIo(ioID, ecaCode);
+    }
+
+    /**
+     * The first parameter of the reply is the status. If the read is not allowed or fails, the server sends zeros
+     * as data, which must not be taken for the value of the PV.
+     */
+    private handle_CA_PROTO_READ_NOTIFY(message: Buffer) {
+        const { parameter1: ecaCode, parameter2: ioID } = readCaHeader(message);
+        if (ecaCode === ECA_VALUES.ECA_NORMAL) {
+            this.context.getReadWriteIos().resolveIo(ioID, message);
+        } else {
+            this.context.getReadWriteIos().rejectIo(ioID, ECA.decode(ecaCode));
+        }
     }
 
     private handle_CA_PROTO_EVENT_ADD(message: Buffer) {
+        const { payloadSize, parameter1: ecaCode, parameter2: subscriptionId } = readCaHeader(message);
+        const monitor = this.getMonitor(subscriptionId);
+        // without a payload it is the reply to CA_PROTO_EVENT_CANCEL
+        if (monitor === undefined || payloadSize === 0) {
+            return;
+        }
+        const channel = monitor.getChannel();
+        monitor.setState(ChannelMonitor_STATES.SUBSCRIBED);
 
-        const headerInfo = readCaHeader(message, 0);
-        const subID = headerInfo.parameter2;
-        const payloadSize = headerInfo.payloadSize;
-        const ecaCode = headerInfo.parameter1;
-
-        if (payloadSize === 0) {
-            // this is a reply from CA_PROTO_EVENT_CANCEL
-            // we do not need to do anything
+        if (ecaCode !== ECA_VALUES.ECA_NORMAL && monitor.isForProperties()) {
+            // the value has another monitor, which tells whether it can be read
+            GlobalMethods.debugLog(`Property monitor of ${channel.getName()} on server ${this.key} got an error`, ECA.decode(ecaCode));
+            monitor.getPromises().resolve("CA_PROTO_EVENT_ADD", "");
             return;
         }
         if (ecaCode !== ECA_VALUES.ECA_NORMAL) {
-            GlobalMethods.errorLog(`CA_PROTO_EVENT_ADD message from server ${this.key} contains an error`);
-            GlobalMethods.errorLog(ECA.decode(ecaCode));
+            // The data is not valid, e.g. the read access was withdrawn. The subscription is still active: the server sends
+            // the value when it can be read again. Until then the last value must not look like a live one.
+            GlobalMethods.errorLog(`Monitor of ${channel.getName()} on server ${this.key} got an error`, ECA.decode(ecaCode));
+            monitor.getPromises().resolve("CA_PROTO_EVENT_ADD", "");
+            channel.destroySoftCallback();
             return;
         }
 
-        let monitor = this.getMonitor(subID);
-
-        if (monitor !== undefined) {
-
-            // set to SUBSCRIBED anyway, used when we resume the monitor
-            monitor.setState(ChannelMonitor_STATES.SUBSCRIBED);
-
-            // decode and update the Channe.dbr
-            // this should not be done in ChannelMonitor.subscribe(), because that function
-            // is invoked only once. We need to decode the buffer everytime when we receive
-            // the CA_PROTO_EVENT_ADD
-            monitor.decodeBuffer(message);
-
-
-            // lift blocking in ChannelMonitor.subscribe()
-            // it should be done after the message is decoded
+        try {
+            channel.getDbr().decodeMessage(message);
+        } finally {
+            // the subscription is active, also when this value cannot be decoded
             monitor.getPromises().resolve("CA_PROTO_EVENT_ADD", "");
-
-            // invoke callback function
-            const listener = monitor.getListener();
-            if (listener !== undefined) {
-                listener(monitor);
-            }
         }
+        monitor.getListener()?.(monitor);
     }
 
-    private handle_CA_PROTO_ECHO(message: Buffer) {
-        // do nothing
-    }
-
+    /**
+     * The server could not carry out a request. The payload is the header of this request, followed by a text.
+     *
+     * The function that waits for the reply must end, there will be no other reply.
+     */
     private handle_CA_PROTO_ERROR(message: Buffer) {
-        let channelClientID = message.readUInt32BE(8);
-        let channel = this.context.getChannel(channelClientID, "ca");
-        let name = channel?.getName();
-        let ecaCode = message.readUInt32BE(12);
-        GlobalMethods.errorLog("");
-        GlobalMethods.errorLog("-------------- Error begins --------------------------");
-        GlobalMethods.errorLog(`TCP server: ${this.serverAddress}:${this.serverPort}`);
-        GlobalMethods.errorLog(ECA.decode(ecaCode));
-        if (channel !== undefined) {
-            GlobalMethods.errorLog(`Channel name: ${name}`);
-            GlobalMethods.errorLog(`Channel client ID: ${channelClientID}`);
+        const { parameter1: channelClientID, parameter2: ecaCode, headerSize } = readCaHeader(message);
+        const eca = ECA.decode(ecaCode);
+        const request = readCaHeader(message, headerSize);
+        const text = message.subarray(headerSize + request.headerSize).toString().split("\0")[0];
+        const channelName = this.context.getChannelByClientID(channelClientID, "ca")?.getName() ?? "unknown";
+        const monitor = request.command === CA_COMMANDS.CA_PROTO_EVENT_ADD ? this.getMonitor(request.parameter2) : undefined;
+        const problem = `CA server ${this.key} reports an error for channel ${channelName}, request 0x${request.command.toString(16)}: ${eca.name} ${text}`;
+        if (monitor?.isForProperties()) {
+            GlobalMethods.debugLog(problem);
+        } else {
+            GlobalMethods.errorLog(problem);
         }
-        GlobalMethods.errorLog(``);
-        GlobalMethods.errorLog(`Orignal message sent to server:`);
 
-        printMsg(
-            message.subarray(CA_MSG_HEADER_SIZE, CA_MSG_HEADER_SIZE * 2),
-            { address: this.serverAddress, port: this.serverPort },
-            "Sending TCP",
-            false,
-            true
-        );
-        GlobalMethods.errorLog(`Error message from server:`);
-        GlobalMethods.errorLog(message.subarray(CA_MSG_HEADER_SIZE * 2).toString());
-        GlobalMethods.errorLog("--------------- Error ends -------------------------");
-        GlobalMethods.errorLog("");
-        //todo: decode statusCode, originalRequest, and errorMessage
-        let originalRequest = "";
-        let errorMessage = "";
-    }
-
-    /**
-     * CA_PROTO_CLEAR_CHANNEL is sent when the channel is destroyed (soft or hard)
-     * The channel state has been updated when this message is sent out,
-     * we do not need to do anything for this reply
-     */
-    private handle_CA_PROTO_CLEAR_CHANNEL(message: Buffer) {
-        // let channelClientID = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter2);
-        // const channel = this.context.getChannel(channelClientID);
-        // if (channel !== undefined) {
-        //     channel.destroySoft();
-        // }
-    }
-
-    private handle_CA_PROTO_SERVER_DISCONN(message: Buffer) {
-        // same as failing to create a channel
-        this.handle_CA_PROTO_CREATE_CH_FAIL(message);
-    }
-
-    /**
-     * Creation channel failed, let's destroy hard this channel.
-     */
-    private handle_CA_PROTO_CREATE_CH_FAIL(message: Buffer) {
-        let channelClientID = message.readUInt32BE(CA_MSG_HEADER_OFFSETS.parameter1);
-        const channel = this.context.getChannel(channelClientID, "ca");
-        if (channel !== undefined) {
-            channel.destroyHard();
+        if (request.command === CA_COMMANDS.CA_PROTO_READ_NOTIFY || request.command === CA_COMMANDS.CA_PROTO_WRITE_NOTIFY) {
+            this.context.getReadWriteIos().rejectIo(request.parameter2, eca);
+        } else if (monitor !== undefined) {
+            // the server does not have this subscription
+            monitor.setState(ChannelMonitor_STATES.FAILED);
+            monitor.getPromises().reject("CA_PROTO_EVENT_ADD", eca.name);
         }
     }
 
-    private handle_CA_PROTO_READ_NOTIFY(message: Buffer) {
-        const headerInfo = readCaHeader(message, 0);
-        const ioID = headerInfo.parameter2;
-
-        // lift the block in Channel.get()
-        this.context.getReadWriteIos().resolveIo(ioID, message);
-    }
-
-
-    // -------------------- channel monitor -------------------------
-
-    /**
-     * Increase the ChannelMonitor's subscription ID by 1 and return it.
-     */
-    obtainMonitorSubscriptionId = () => {
-        // const currentId = this.getMonitorSubscriptionId();
-        // let newId = currentId + 1;
-        // if (newId >= 0xffffffff) { // 4 bytes
-        //     newId = 0;
-        // }
-        // this.setMonitorSubscriptionId(newId);
-        // return newId;
-        const context = this.getContext();
-        const newId = context.getReadWriteIos().obtainAnId();
-        return newId;
-    }
-
-
-    // send CA_PROTO_EVENTS_OFF to server, no reply
-    pauseEvents() {
-        let buffer = generateCAHeader(
-            CA_COMMANDS.CA_PROTO_EVENTS_OFF, // 0x08
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0 // reserved
-        );
-        this.send(buffer);
-        for (let name in this.channels) {
-            const channel = this.channels[name];
-            for (let monitor of channel.monitors) {
-                monitor.setState(ChannelMonitor_STATES.PAUSED);
-            }
-        }
-    }
-
-    // send CA_PROTO_EVENTS_ON to server, no reply
-    resumeEvents() {
-        let buffer = generateCAHeader(
-            CA_COMMANDS.CA_PROTO_EVENTS_ON, // 0x09
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0, // reserved
-            0 // reserved
-        );
-        this.send(buffer);
-        for (let name in this.channels) {
-            const channel = this.channels[name];
-            for (let monitor of channel.monitors) {
-                monitor.setState(ChannelMonitor_STATES.SUBSCRIBED);
-            }
-        }
-    }
-
-    // ---------------------- getters and setters -------------------
-
-    removeChannel = (channelName: string) => {
-        GlobalMethods.infoLog(`Removing channel "${channelName}" from TCPTransoprt "${this.key}"`);
-        delete this.channels[channelName];
-    };
-
-    getMonitors = () => {
-        return this.monitors;
-    }
+    // -------------------- channel monitors ------------------------
 
     /**
      * Get the ChannelMonitor by its subscription ID
      */
-    getMonitor = (subscriptionId: number): ChannelMonitor | undefined => {
-        return this.getMonitors()[`${subscriptionId}`];
-    };
-
-    addMonitor = (newMonitor: ChannelMonitor) => {
-        const subscriptionId = newMonitor.getSubscriptionId();
-        this.getMonitors()[`${subscriptionId}`] = newMonitor;
+    getMonitor(subscriptionId: number): ChannelMonitor | undefined {
+        return this.monitors.get(subscriptionId);
     }
 
-    removeMonitor = (subscriptionId: number) => {
-        delete this.getMonitors()[`${subscriptionId}`];
+    addMonitor(newMonitor: ChannelMonitor) {
+        this.monitors.set(newMonitor.getSubscriptionId(), newMonitor);
     }
 
-    getSocket = () => {
-        return this.socket;
+    removeMonitor(subscriptionId: number) {
+        this.monitors.delete(subscriptionId);
     }
 
-    getPromises = () => {
-        return this.promises;
-    }
-
-    getState = () => {
-        return this.state;
-    }
-
-    getStateStr = () => {
-        return TCPTransport_STATES[this.getState()];
-    }
-
-    setState = (newState: TCPTransport_STATES) => {
-        this.state = newState;
-    }
-
-    getServerAddress = () => {
-        return this.serverAddress;
-    }
-
-    getServerPort = () => {
-        return this.serverPort;
-    }
-
-    getServerSchedulingPriority = () => {
-        return this.serverSchedulingPriority;
-    }
-
-    getChannels = () => {
-        return this.channels;
-    }
-
-    getChannel = (channelName: string): Channel | undefined => {
-        return this.getChannels()[channelName];
-    }
-
-    getContext = () => {
-        return this.context;
-    }
-
-    getTimeouts = () => {
-        return this.timeouts;
-    }
-
-    getKey = () => {
-        return this.key;
-    }
+    // ------------------------- channels ---------------------------
 
     /**
-     * Associate a Channel object with this TCPTransoport object.
-     * 
-     * (1) add this TCPTransoport object to Channel
-     * 
-     * (2) add the Channel object to TCPTransoport.channels
+     * Associate a Channel object with this TCPTransport object, on both sides.
      */
     associateChannel(channel: Channel) {
-        GlobalMethods.infoLog(
-            `Add channel ${channel.getName()} to TCPTransport ${this.serverAddress}:${this.serverPort}:${this.serverSchedulingPriority}`
-        );
-
-        // (1)
         channel.setTcpTransport(this);
-
-        // (2)
-        this.channels[channel.getName()] = channel;
-    }
-
-    getIntervals = () => {
-        return this.intervals;
-    }
-
-    getNetworkStats = () => {
-        return this.networkStats;
-    }
-
-    getProtocol = () => {
-        return this.protocol;
+        this.channels.set(channel.getName(), channel);
     }
 
     /**
-     * Get the endian for encoding and decoding a message.
-     * 
-     * If the messageType is "encoding", the message is ignored.
-     * 
-     * If the messageType is "decoding", the message must be a Buffer.
-     * 
-     * @throws if the message is not avaiable when the messageType is encoding
+     * Remove a channel. The connection is closed together with its last channel.
      */
-    getEndian = (message: Buffer | undefined, messageType: "encoding" | "decoding") => {
-        if (messageType === "encoding") {
-            return this.endian;
-        } else {
-            if (message === undefined) {
-                throw new Error("TCPTransport.getEndian() input error: the message must be a Buffer");
-            }
-
-            // if (this.useGlobalEndianForDecoding === true) {
-            //     return this.endian;
-            // } else {
-                // read the 7th bit of FLAGS byte in the mssage
-                const endian = readPvaEndian(message, 0);
-                return endian;
-            // }
+    removeChannel(channelName: string) {
+        this.channels.delete(channelName);
+        if (this.channels.size === 0) {
+            this.destroyHard();
         }
     }
 
-    /**
-     * It is defined by the 7th bit of flags in PVA_PROTO_SET_BYTE_ORDER message, which
-     * is the first message sent from the server.
-     */
-    setEndian = (newEndian: ENDIAN) => {
-        this.endian = newEndian;
+    getChannels(): Channel[] {
+        return [...this.channels.values()];
     }
 
-    getPvaTypesRegistry = () => {
+    // ---------------------- getters and setters -------------------
+
+    getState(): TCPTransport_STATES {
+        return this.state;
+    }
+
+    private setState(newState: TCPTransport_STATES) {
+        this.state = newState;
+    }
+
+    getServerAddress(): string {
+        return this.serverAddress;
+    }
+
+    getServerPort(): number {
+        return this.serverPort;
+    }
+
+    getServerCaMinorVersion(): number | undefined {
+        return this.serverCaMinorVersion;
+    }
+
+    getKey(): string {
+        return this.key;
+    }
+
+    getNetworkStats() {
+        return this.networkStats.getLastSecond();
+    }
+
+    /**
+     * Get the endian of the PVA messages to this server
+     */
+    getEndian(): ENDIAN {
+        return this.endian;
+    }
+
+    /**
+     * The types that this server has defined with an ID. It may refer to them in all later messages.
+     */
+    getPvaTypesRegistry() {
         return this.pvaTypesRegistry;
     }
 }

@@ -15,11 +15,11 @@ export class ECA {
 	static decode = (code: number): {name: string, value: string, severity: string, id: number } => {
 		const id = (code & 0xfff8) >> 3;
 		const severity = code & 0x7;
-        const name = ECA_VALUES[code];
+        const value = "0x" + code.toString(16);
         return {
-            name: name,
-            value: "0x" + code.toString(16),
-            severity: ECA_SEVERITIES[severity],
+            name: ECA_VALUES[code] ?? `unknown error ${value}`,
+            value: value,
+            severity: ECA_SEVERITIES[severity] ?? `${severity}`,
             id: id,
         }
 	};

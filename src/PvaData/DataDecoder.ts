@@ -1,6 +1,5 @@
-import { checkDataAndType, checkType, SIZE_TYPE, type_typeIndex, typeIndexEnum } from "./PvaData_typeEncoding";
-import { readDouble, readFloat, readInt16, readInt32, readInt64, readInt8, readUInt16, readUInt32, readUInt64, readUInt8 } from "./PvaMethods";
-import { ENDIAN } from "./PvaMethods"
+import { checkDataAndType, checkType, obtainElementType, SIZE_TYPE, type_typeIndex, typeIndexEnum, UNSELECTED_UNION_INDEX } from "./PvaData_typeEncoding";
+import { checkRemainingBytes, elementFormats, ENDIAN, NULL_SIZE, readElements, readSize, readString, readUInt8, setField, type_elementReader } from "./PvaMethods";
 import { decodeType, getDecodingTypeNewOffset } from "./TypeDecoder";
 
 // ---------------------- offset of decoding -----------------------
@@ -23,66 +22,12 @@ export const getDecodingDataNewOffset = () => {
 // ------------------------- size data decoding ---------------------
 
 /**
- * Obtain a size from Buffer.
- * 
- * It is internally used for data decoding. It updates the decodingNewOffset variable.
- * 
- * There is a same decodeSize() in TypeDecoder, they have same functionality, but modifying different decodingNewOffset
- * 
- * The PV Access protocol on the 0xff prefix is incorrect. 
- * 
-  * @param {Buffer} buffer The input buffer
- * 
- * @param {number} offset The beginning byte in the buffer
- * 
- * @param {Endian} endian The endian that is used to decode the number
- * 
- * @param {SIZE_TYPE | undefined} sizeType The type of size. In PVA protocol, nomally a size should be encoded to a "size". 
- *                                         However, some sizes are encoded as "unsigned short".
- *                                         If undefined, it is decoded as a "size"
- * 
- * @returns {{size: number | bigint}} the size value
- * 
- * @throws when the buffer cannot be correctly decoded
+ * Read a size and move the decodingNewOffset behind it.
  */
-export const decodeSize = (buffer: Buffer, offset: number, endian: ENDIAN, sizeType: SIZE_TYPE | undefined): number | bigint => {
-
-    if (sizeType === SIZE_TYPE.unsigned_short) {
-        const size = readUInt16(buffer, offset, endian);
-        decodingNewOffset = offset + 2;
-        return size;
-    } else { // undefined or SIZE_TYPE.size
-
-        // 
-        const byte1: number = readUInt8(buffer, offset, endian);
-        if (byte1 < 0xfe) {
-            // [0, 254)
-            decodingNewOffset = offset + 1;
-            return byte1;
-        } else if (byte1 === 0xfe) {
-            // >= 254
-            const byte2to5 = readUInt32(buffer, offset + 1, endian);
-            if (byte2to5 >= 0xfe && byte2to5 < 0x7fffffff) { // >=255 and < 2^31 -1
-                decodingNewOffset = offset + 5;
-                return byte2to5;
-            } else if (byte2to5 === 0x7fffffff) {
-                // >= 2^31  -1 && < 2^64 - 1
-                const byte6to13 = readUInt64(buffer, offset + 5, endian);
-                if (byte6to13 >= 0x7fffffff && byte6to13 < 0x7fffffffffffffffn) {
-                    decodingNewOffset = offset + 13;
-                    return byte6to13;
-                } else {
-                    throw new Error("");
-                }
-            } else {
-                throw new Error("");
-            }
-        } else {
-            // we should not have this case
-            throw new Error("");
-        }
-
-    }
+const decodeSize = (buffer: Buffer, offset: number, endian: ENDIAN, sizeType: SIZE_TYPE | undefined): number => {
+    const { size, nextOffset } = readSize(buffer, offset, endian, sizeType);
+    decodingNewOffset = nextOffset;
+    return size;
 };
 
 // ---------------------- Status data decoding ----------------------
@@ -133,33 +78,34 @@ export const decodeStatus = (buffer: Buffer, offset: number, endian: ENDIAN) => 
 // ------------------------ BitSets data decoding -------------------
 
 /**
+ * Obtain the numbers of the bits that are set.
+ * 
+ * The mask is a size in bytes, then 64-bit words in the byte order of the message, then the
+ * remaining bytes one by one. In a little endian message this is the same as a sequence of bytes.
+ * 
  * @throws when the buffer cannot be successfully decoded
  */
 export const decodeBitSets = (buffer: Buffer, offset: number, endian: ENDIAN) => {
-
     const size = decodeSize(buffer, offset, endian, SIZE_TYPE.size);
-    if (size < 255) {
-        offset = offset + 1;
-    } else if (size >= 255 && size < 0x7fffffff) {
-        offset = offset + 1 + 4;
-    } else {
-        offset = offset + 1 + 4 + 8;
+    checkRemainingBytes(buffer, decodingNewOffset, size);
+    const mask = Buffer.from(buffer.subarray(decodingNewOffset, decodingNewOffset + size));
+    decodingNewOffset = decodingNewOffset + size;
+    if (endian === ENDIAN.BIG) {
+        mask.subarray(0, size - size % 8).swap64();
     }
+
     const result: number[] = [];
-    for (let ii = offset; ii < offset + Number(size); ii++) {
-        const byteValue = readUInt8(buffer, ii, endian);
+    for (let ii = 0; ii < size; ii++) {
         for (let jj = 0; jj < 8; jj++) {
-            const bitValue = (byteValue >> jj) & 0x01;
-            if (bitValue === 1) {
-                result.push((ii - offset) * 8 + jj);
+            if ((mask[ii] >> jj) & 0x01) {
+                result.push(ii * 8 + jj);
             }
         }
     }
-    decodingNewOffset = offset + Number(size);
     return result;
 }
 
-
+// ------------------------ PVA data decoding -----------------------
 
 /**
  * Decode PVA a Buffer data using the provided type.
@@ -184,864 +130,319 @@ export const decodeData = (
     buffer: Buffer,
     offset: number,
     endian: ENDIAN) => {
+    // both checks go through the whole type tree
     checkType(type);
-    const typeIndex = type["typeIndex"];
-    const decoder = DataDecoder[typeIndex as type_typeIndex]; // for typescript
-    if (decoder === undefined) {
-        throw new Error(`Cannot find data decoder for type index ${typeIndex}`);
-    }
-
-    // the "type as any" is safe guarded by the above decoder() finding process
-    // in the DataDecoder object definition, we have gauranteed that the type["typeIndex"] matches the its key in DataDecoder object
-    const result: any = decoder(type, buffer, offset, endian);
-
+    const result = decodeCheckedType(type, buffer, offset, endian);
     checkDataAndType(result, type);
     return result;
 }
 
-const DataDecoder = {
+/**
+ * Same as decodeData(), for the parts of a type that has been checked already.
+ */
+const decodeCheckedType = (
+    type: any,
+    buffer: Buffer,
+    offset: number,
+    endian: ENDIAN): any => {
+    const typeIndex = type["typeIndex"] as type_typeIndex;
+    const decoder = DataDecoder[typeIndex];
+    if (decoder === undefined) {
+        throw new Error(`Cannot find data decoder for type index ${typeIndex}`);
+    }
+    return decoder(type, buffer, offset, endian);
+}
 
-    // complex_variableSizeArray_variantUnion 
+/**
+ * Read the byte in front of each element of a structure, union or variant union array.
+ * 0x00 means this element is null, anything else means this element is not null.
+ */
+const decodePresenceFlag = (buffer: Buffer, endian: ENDIAN): boolean => {
+    const flag = readUInt8(buffer, decodingNewOffset, endian);
+    decodingNewOffset = decodingNewOffset + 1;
+    return flag !== 0;
+}
+
+const decodeElement = <T>(buffer: Buffer, offset: number, endian: ENDIAN, format: type_elementReader<T>): T => {
+    const result = format.read(buffer, offset, endian);
+    decodingNewOffset = offset + format.size;
+    return result;
+}
+
+/**
+ * Elements of a fixed size array, their number is in the type
+ */
+const decodeFixedSizeArray = <T>(type: { size: number }, buffer: Buffer, offset: number, endian: ENDIAN, format: type_elementReader<T>): T[] => {
+    const result = readElements(buffer, offset, type["size"], format, endian);
+    decodingNewOffset = offset + type["size"] * format.size;
+    return result;
+}
+
+/**
+ * Elements of a bounded or variable size array, their number is in front of the first element
+ */
+const decodeSizedArray = <T>(type: { sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN, format: type_elementReader<T>): T[] => {
+    const size = decodeSize(buffer, offset, endian, type["sizeType"]);
+    const result = readElements(buffer, decodingNewOffset, size, format, endian);
+    decodingNewOffset = decodingNewOffset + size * format.size;
+    return result;
+}
+
+const decodeString = (buffer: Buffer, offset: number, endian: ENDIAN, sizeType: SIZE_TYPE | undefined): string => {
+    const { text, nextOffset } = readString(buffer, offset, endian, sizeType);
+    decodingNewOffset = nextOffset;
+    return text;
+}
+
+const decodeStrings = (count: number, buffer: Buffer, offset: number, endian: ENDIAN): string[] => {
+    decodingNewOffset = offset;
+    const result: string[] = [];
+    for (let ii = 0; ii < count; ii++) {
+        result.push(decodeString(buffer, decodingNewOffset, endian, undefined));
+    }
+    return result;
+}
+
+/**
+ * Decode a value that is sent together with its type
+ *
+ * @returns {} when it is null, then there is neither a type nor a value
+ */
+const decodeVariantUnion = (buffer: Buffer, offset: number, endian: ENDIAN): { type?: any, value?: any } => {
+    const type = decodeType(buffer, offset, endian);
+    // get the offset from TypeDecoder
+    decodingNewOffset = getDecodingTypeNewOffset();
+    if (Object.keys(type).length === 0) {
+        return {};
+    }
+    return { type: type, value: decodeCheckedType(type, buffer, decodingNewOffset, endian) };
+}
+
+type type_dataDecoder = (type: any, buffer: Buffer, offset: number, endian: ENDIAN) => any;
+
+const DataDecoder: Partial<Record<type_typeIndex, type_dataDecoder>> = {
+
+    // complex_variableSizeArray_variantUnion
     "0x8a": (type: { typeIndex: "0x8a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
+        const size = decodeSize(buffer, offset, endian, type["sizeType"]);
         const result: any[] = [];
-
-        const decoder = DataDecoder["0x82"];
-
         for (let ii = 0; ii < size; ii++) {
-            const union = decoder({ typeIndex: "0x82" }, buffer, decodingNewOffset, endian);
-            result.push(union);
+            // {} is a null element, an element without a type is the same
+            result.push(decodePresenceFlag(buffer, endian) ? decodeVariantUnion(buffer, decodingNewOffset, endian) : {});
         }
         return result;
     },
 
-    // complex_variableSizeArray_union_no_null
-    "0x89a": (type: { typeIndex: "0x89a", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: any[] = [];
-
-        const decoder = DataDecoder["0x81"];
-
-        for (let ii = 0; ii < size; ii++) {
-            const union = decoder({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], typeIndex: "0x81" }, buffer, decodingNewOffset, endian);
-            result.push(union);
-        }
-        return result;
-    },
-
-
-    // complex_variableSizeArray_union  
-    // for complex (struct/union) element, there is a 0x00 or 0x01 in front of the structure/union data
-    // 0x00 means this element is null, 0x01 means this element is not null
+    // complex_variableSizeArray_union
     "0x89": (type: { typeIndex: "0x89", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
+        const size = decodeSize(buffer, offset, endian, type["sizeType"]);
+        const elementType = obtainElementType(type, "0x81");
         const result: any[] = [];
-
-        const decoder = DataDecoder["0x81"];
-
         for (let ii = 0; ii < size; ii++) {
-            if (buffer[decodingNewOffset] === 0x01) {
-                decodingNewOffset = decodingNewOffset + 1;
-                const union = decoder({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], typeIndex: "0x81" }, buffer, decodingNewOffset, endian);
-                result.push(union);
-            } else {
-                decodingNewOffset = decodingNewOffset + 1;
-                result.push({}); // null data, this is allowed for complex (struct/union) data type
-            }
+            const union = decodePresenceFlag(buffer, endian) ? decodeCheckedType(elementType, buffer, decodingNewOffset, endian) : undefined;
+            // {} is a null element, an element without a selected member is the same
+            result.push(union === undefined || union["index"] === UNSELECTED_UNION_INDEX ? {} : union);
         }
         return result;
     },
 
-    // complex_variableSizeArray_structure_no_null
-    "0x88a": (type: { typeIndex: "0x88a", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: any[] = [];
-
-        const decoder = DataDecoder["0x80"];
-
-        for (let ii = 0; ii < size; ii++) {
-            const struct = decoder({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], typeIndex: "0x80" }, buffer, decodingNewOffset, endian);
-            result.push(struct);
-        }
-        return result;
-    },
-
-
-    // complex_variableSizeArray_structure 
-    // for complex (struct/union) element, there is a 0x00 or 0x01 in front of the structure/union data
-    // 0x00 means this element is null, 0x01 means this element is not null
+    // complex_variableSizeArray_structure
     "0x88": (type: { typeIndex: "0x88", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
+        const size = decodeSize(buffer, offset, endian, type["sizeType"]);
+        const elementType = obtainElementType(type, "0x80");
         const result: any[] = [];
-
-        const decoder = DataDecoder["0x80"];
-
         for (let ii = 0; ii < size; ii++) {
-            if (buffer[decodingNewOffset] === 0x01) {
-                decodingNewOffset = decodingNewOffset + 1;
-                const struct = decoder({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], typeIndex: "0x80" }, buffer, decodingNewOffset, endian);
-                result.push(struct);
-            } else {
-                decodingNewOffset = decodingNewOffset + 1;
-                result.push({}); // null data, this is allowed for complex (struct/union) data type
-            }
+            // {} is a null element
+            result.push(decodePresenceFlag(buffer, endian) ? decodeCheckedType(elementType, buffer, decodingNewOffset, endian) : {});
         }
         return result;
     },
 
-    // complex_scalar_boundedString 
-    "0x83": (type: { typeIndex: "0x83", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // complex_scalar_boundedString
+    "0x83": (type: { typeIndex: "0x83", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) =>
+        decodeString(buffer, offset, endian, type["sizeType"]),
 
-        const str = decodeData({ typeIndex: "0x60" }, buffer, decodingNewOffset, endian);
+    // complex_scalar_variantUnion
+    "0x82": (type: { typeIndex: "0x82", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) =>
+        decodeVariantUnion(buffer, offset, endian),
 
-        return str;
-    },
-
-    // complex_scalar_variantUnion 
-    "0x82": (type: { typeIndex: "0x82", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN): any => {
-
-        decodingNewOffset = offset;
-
-        // decode type
-        const dataType = decodeType(buffer, decodingNewOffset, endian);
-
-        if (Object.keys(dataType).length === 0) {
-            // throw new Error(`Variant union type cannot be empty`);
-            decodingNewOffset = decodingNewOffset + 1;
-            return {
-                type: { typeIndex: "0x0" },
-                value: false,
-            }
+    // complex_scalar_union
+    "0x81": (type: { typeIndex: "0x81", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
+        // no member is selected, for example an image PV before its first frame
+        if (type["sizeType"] !== SIZE_TYPE.unsigned_short && buffer[offset] === NULL_SIZE) {
+            decodingNewOffset = offset + 1;
+            return { index: UNSELECTED_UNION_INDEX, value: undefined };
         }
-        // get the offset from TypeDecoder
-        decodingNewOffset = getDecodingTypeNewOffset();
 
-        // decode data
-        const dataValue = decodeData(dataType, buffer, decodingNewOffset, endian);
-        return { type: dataType, value: dataValue }
-    },
-
-    // complex_scalar_union 
-    "0x81": (type: { typeIndex: "0x81", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN): any => {
-        decodingNewOffset = offset;
-
-        const index = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
+        const index = decodeSize(buffer, offset, endian, type["sizeType"]);
         const fieldTypes = Object.values(type["fields"]);
-        const selectedType = fieldTypes[Number(index)];
-
-        const value = decodeData(selectedType, buffer, decodingNewOffset, endian);
+        if (index >= fieldTypes.length) {
+            throw new Error(`Union ${type["name"]} has ${fieldTypes.length} members, member ${index} does not exist`);
+        }
 
         // return must include the index, we don't want to lose any information
-        return { index: Number(index), value: value };
+        return { index: index, value: decodeCheckedType(fieldTypes[index], buffer, decodingNewOffset, endian) };
     },
 
-    // complex_scalar_structure 
-    "0x80": (type: { typeIndex: "0x80", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN): any => {
+    // complex_scalar_structure
+    "0x80": (type: { typeIndex: "0x80", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, buffer: Buffer, offset: number, endian: ENDIAN) => {
         decodingNewOffset = offset;
-
-        const result: any = {};
-
-        const fieldNames = Object.keys(type["fields"]);
-        const fieldTypes = Object.values(type["fields"]);
-        for (let ii = 0; ii < fieldNames.length; ii++) {
-            const fieldName = fieldNames[ii];
-            const fieldType = fieldTypes[ii];
-
-            const fieldValue = decodeData(fieldType, buffer, decodingNewOffset, endian);
-
-            result[fieldName] = fieldValue;
-        }
-
-        return result;
-    },
-
-    // string_fixedSizeArray 
-    "0x78": (type: { typeIndex: "0x78", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: string[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const str = decodeData({ typeIndex: "0x60" }, buffer, decodingNewOffset, endian);
-            result.push(str);
+        const result: Record<string, any> = {};
+        for (const [fieldName, fieldType] of Object.entries(type["fields"])) {
+            setField(result, fieldName, decodeCheckedType(fieldType, buffer, decodingNewOffset, endian));
         }
         return result;
     },
 
-    // string_boundedSizeArray 
+    // string_fixedSizeArray
+    "0x78": (type: { typeIndex: "0x78", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) =>
+        decodeStrings(type["size"], buffer, offset, endian),
+
+    // string_boundedSizeArray
     "0x70": (type: { typeIndex: "0x70", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: string[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const str = decodeData({ typeIndex: "0x60" }, buffer, decodingNewOffset, endian);
-            result.push(str);
-        }
-
-        return result;
+        const size = decodeSize(buffer, offset, endian, type["sizeType"]);
+        return decodeStrings(size, buffer, decodingNewOffset, endian);
     },
 
-    // string_variableSizeArray 
+    // string_variableSizeArray
     "0x68": (type: { typeIndex: "0x68", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: string[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const str = decodeData({ typeIndex: "0x60" }, buffer, decodingNewOffset, endian);
-            result.push(str);
-        }
-
-        return result;
+        const size = decodeSize(buffer, offset, endian, type["sizeType"]);
+        return decodeStrings(size, buffer, decodingNewOffset, endian);
     },
 
-    // string_scalar 
-    "0x60": (type: { typeIndex: "0x60", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN): string => {
-        decodingNewOffset = offset;
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-        // when the required end of toString() is larger than the buffer size, 
-        // Buffer.toString() simply return the longest possible result
-        // In here, we should throw an exception
-        const str = buffer.toString("utf-8", decodingNewOffset, decodingNewOffset + Number(size));
-        if (str.length !== size) {
-            throw new Error("Error reading string: size do not match")
-        }
-        decodingNewOffset = decodingNewOffset + Number(size);
-        return str;
-    },
-
-    // floatingPoint_fixedSizeArray_binary64 
-    "0x5b": (type: { typeIndex: "0x5b", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x43" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // floatingPoint_fixedSizeArray_binary32 
-    "0x5a": (type: { typeIndex: "0x5a", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x42" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // floatingPoint_boundedSizeArray_binary64 
-    "0x53": (type: { typeIndex: "0x53", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: number[] = [];
-
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x43" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // floatingPoint_boundedSizeArray_binary32 
-    "0x52": (type: { typeIndex: "0x52", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // string_scalar
+    "0x60": (type: { typeIndex: "0x60", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) =>
+        decodeString(buffer, offset, endian, type["sizeType"]),
 
-        const size = type["size"];
+    // floatingPoint_fixedSizeArray_binary64
+    "0x5b": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.double),
 
-        const result: number[] = [];
-
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x42" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
+    // floatingPoint_fixedSizeArray_binary32
+    "0x5a": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.float),
 
-    // floatingPoint_variableSizeArray_binary64 
-    "0x4b": (type: { typeIndex: "0x4b", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // floatingPoint_boundedSizeArray_binary64
+    "0x53": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.double),
 
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
+    // floatingPoint_boundedSizeArray_binary32
+    "0x52": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.float),
 
-        const result: number[] = [];
+    // floatingPoint_variableSizeArray_binary64
+    "0x4b": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.double),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x43" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
+    // floatingPoint_variableSizeArray_binary32
+    "0x4a": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.float),
 
-    // floatingPoint_variableSizeArray_binary32 
-    "0x4a": (type: { typeIndex: "0x4a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // floatingPoint_scalar_binary64
+    "0x43": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.double),
 
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
+    // floatingPoint_scalar_binary32
+    "0x42": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.float),
 
-        const result: number[] = [];
+    // integer_fixedSizeArray_unsignedLong
+    "0x3f": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.uint64),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x42" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
+    // integer_fixedSizeArray_unsignedInt
+    "0x3e": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.uint32),
 
-    // floatingPoint_scalar_binary64 
-    "0x43": (type: { typeIndex: "0x43", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readDouble(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 8;
-        return result;
-    },
+    // integer_fixedSizeArray_unsignedShort
+    "0x3d": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.uint16),
 
-    // floatingPoint_scalar_binary32 
-    "0x42": (type: { typeIndex: "0x42", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readFloat(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 4;
-        return result;
-    },
+    // integer_fixedSizeArray_unsignedByte
+    "0x3c": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.uint8),
 
-    // integer_fixedSizeArray_unsignedLong 
-    "0x3f": (type: { typeIndex: "0x3f", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_fixedSizeArray_signedLong
+    "0x3b": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.int64),
 
-        const size = type["size"];
+    // integer_fixedSizeArray_signedInt
+    "0x3a": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.int32),
 
-        const result: bigint[] = [];
+    // integer_fixedSizeArray_signedShort
+    "0x39": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.int16),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x27" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
+    // integer_fixedSizeArray_signedByte
+    "0x38": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.int8),
 
-        return result;
-    },
+    // integer_boundedSizeArray_unsignedLong
+    "0x37": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint64),
 
-    // integer_fixedSizeArray_unsignedInt 
-    "0x3e": (type: { typeIndex: "0x3e", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_boundedSizeArray_unsignedInt
+    "0x36": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint32),
 
-        const size = type["size"];
+    // integer_boundedSizeArray_unsignedShort
+    "0x35": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint16),
 
-        const result: number[] = [];
+    // integer_boundedSizeArray_unsignedByte
+    "0x34": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint8),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x26" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
+    // integer_boundedSizeArray_signedLong
+    "0x33": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int64),
 
-        return result;
-    },
+    // integer_boundedSizeArray_signedInt
+    "0x32": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int32),
 
-    // integer_fixedSizeArray_unsignedShort 
-    "0x3d": (type: { typeIndex: "0x3d", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_boundedSizeArray_signedShort
+    "0x31": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int16),
 
-        const size = type["size"];
+    // integer_boundedSizeArray_signedByte
+    "0x30": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int8),
 
-        const result: number[] = [];
+    // integer_variableSizeArray_unsignedLong
+    "0x2f": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint64),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x25" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
+    // integer_variableSizeArray_unsignedInt
+    "0x2e": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint32),
 
-    // integer_fixedSizeArray_unsignedByte 
-    "0x3c": (type: { typeIndex: "0x3c", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_variableSizeArray_unsignedShort
+    "0x2d": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint16),
 
-        const size = type["size"];
+    // integer_variableSizeArray_unsignedByte
+    "0x2c": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.uint8),
 
-        const result: number[] = [];
+    // integer_variableSizeArray_signedLong
+    "0x2b": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int64),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x24" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
+    // integer_variableSizeArray_signedInt
+    "0x2a": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int32),
 
-        return result;
-    },
+    // integer_variableSizeArray_signedShort
+    "0x29": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int16),
 
-    // integer_fixedSizeArray_signedLong 
-    "0x3b": (type: { typeIndex: "0x3b", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_variableSizeArray_signedByte
+    "0x28": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.int8),
 
-        const size = type["size"];
+    // integer_scalar_unsignedLong
+    "0x27": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.uint64),
 
-        const result: bigint[] = [];
+    // integer_scalar_unsignedInt
+    "0x26": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.uint32),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x23" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
+    // integer_scalar_unsignedShort
+    "0x25": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.uint16),
 
-        return result;
-    },
+    // integer_scalar_unsignedByte
+    "0x24": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.uint8),
 
-    // integer_fixedSizeArray_signedInt 
-    "0x3a": (type: { typeIndex: "0x3a", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // integer_scalar_signedLong
+    "0x23": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.int64),
 
-        const size = type["size"];
+    // integer_scalar_signedInt
+    "0x22": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.int32),
 
-        const result: number[] = [];
+    // integer_scalar_signedShort
+    "0x21": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.int16),
 
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x22" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
+    // integer_scalar_signedByte
+    "0x20": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.int8),
 
-        return result;
-    },
+    // boolean_fixedSizeArray
+    "0x18": (type, buffer, offset, endian) => decodeFixedSizeArray(type, buffer, offset, endian, elementFormats.boolean),
 
-    // integer_fixedSizeArray_signedShort 
-    "0x39": (type: { typeIndex: "0x39", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
+    // boolean_boundedSizeArray
+    "0x10": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.boolean),
 
-        const size = type["size"];
+    // boolean_variableSizeArray
+    "0x8": (type, buffer, offset, endian) => decodeSizedArray(type, buffer, offset, endian, elementFormats.boolean),
 
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x21" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_fixedSizeArray_signedByte 
-    "0x38": (type: { typeIndex: "0x38", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x20" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_boundedSizeArray_unsignedLong 
-    "0x37": (type: { typeIndex: "0x37", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: bigint[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x27" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_boundedSizeArray_unsignedInt 
-    "0x36": (type: { typeIndex: "0x36", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x26" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_boundedSizeArray_unsignedShort 
-    "0x35": (type: { typeIndex: "0x35", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x25" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-
-        return result;
-    },
-
-    // integer_boundedSizeArray_unsignedByte 
-    "0x34": (type: { typeIndex: "0x34", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x24" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-
-        return result;
-    },
-
-    // integer_boundedSizeArray_signedLong 
-    "0x33": (type: { typeIndex: "0x33", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: bigint[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x23" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_boundedSizeArray_signedInt 
-    "0x32": (type: { typeIndex: "0x32", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x22" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-
-    },
-    // integer_boundedSizeArray_signedShort 
-    "0x31": (type: { typeIndex: "0x31", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x21" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_boundedSizeArray_signedByte 
-    "0x30": (type: { typeIndex: "0x30", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const num = decodeData({ typeIndex: "0x20" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_unsignedLong 
-    "0x2f": (type: { typeIndex: "0x2f", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: bigint[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x27" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_unsignedInt 
-    "0x2e": (type: { typeIndex: "0x2e", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x26" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_unsignedShort 
-    "0x2d": (type: { typeIndex: "0x2d", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x25" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_unsignedByte 
-    "0x2c": (type: { typeIndex: "0x2c", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x24" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_signedLong 
-    "0x2b": (type: { typeIndex: "0x2b", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: bigint[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x23" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_signedInt 
-    "0x2a": (type: { typeIndex: "0x2a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x22" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_signedShort 
-    "0x29": (type: { typeIndex: "0x29", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x21" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_variableSizeArray_signedByte 
-    "0x28": (type: { typeIndex: "0x28", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: number[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const num = decodeData({ typeIndex: "0x20" }, buffer, decodingNewOffset, endian);
-            result.push(num);
-        }
-        return result;
-    },
-
-    // integer_scalar_unsignedLong 
-    "0x27": (type: { typeIndex: "0x27", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readUInt64(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 8;
-        return result;
-    },
-
-    // integer_scalar_unsignedInt 
-    "0x26": (type: { typeIndex: "0x26", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readUInt32(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 4;
-        return result;
-    },
-
-    // integer_scalar_unsignedShort 
-    "0x25": (type: { typeIndex: "0x25", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readUInt16(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 2;
-        return result;
-    },
-
-    // integer_scalar_unsignedByte 
-    "0x24": (type: { typeIndex: "0x24", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readUInt8(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 1;
-        return result;
-    },
-
-    // integer_scalar_signedLong 
-    "0x23": (type: { typeIndex: "0x23", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readInt64(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 8;
-        return result;
-    },
-
-    // integer_scalar_signedInt 
-    "0x22": (type: { typeIndex: "0x22", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readInt32(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 4;
-        return result;
-    },
-
-    // integer_scalar_signedShort 
-    "0x21": (type: { typeIndex: "0x21", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readInt16(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 2;
-        return result;
-    },
-
-    // integer_scalar_signedByte 
-    "0x20": (type: { typeIndex: "0x20", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readInt8(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 1;
-        return result;
-    },
-
-    // boolean_fixedSizeArray 
-    "0x18": (type: { typeIndex: "0x18", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-
-        const result: boolean[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const element = decodeData({ typeIndex: "0x0" }, buffer, decodingNewOffset, endian);
-            result.push(element);
-        }
-        return result;
-    },
-
-    // boolean_boundedSizeArray 
-    "0x10": (type: { typeIndex: "0x10", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = type["size"];
-        const actualSize = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: boolean[] = [];
-
-        for (let ii = 0; ii < actualSize; ii++) {
-            const element = decodeData({ typeIndex: "0x0" }, buffer, decodingNewOffset, endian);
-            result.push(element);
-        }
-        return result;
-    },
-
-    // boolean_variableSizeArray 
-    "0x8": (type: { typeIndex: "0x8", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-
-        const size = decodeSize(buffer, decodingNewOffset, endian, type["sizeType"]);
-
-        const result: boolean[] = [];
-
-        for (let ii = 0; ii < size; ii++) {
-            const element = decodeData({ typeIndex: "0x0" }, buffer, decodingNewOffset, endian);
-            result.push(element);
-        }
-        return result;
-    },
-
-    // boolean_scalar 
-    "0x0": (type: { typeIndex: "0x0", id?: number, tag?: number, sizeType?: SIZE_TYPE }, buffer: Buffer, offset: number, endian: ENDIAN) => {
-        decodingNewOffset = offset;
-        const result = readUInt8(buffer, decodingNewOffset, endian);
-        decodingNewOffset = decodingNewOffset + 1;
-        return result === 0 ? false : true;
-    },
+    // boolean_scalar
+    "0x0": (type, buffer, offset, endian) => decodeElement(buffer, offset, endian, elementFormats.boolean),
 }

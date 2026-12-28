@@ -1,7 +1,9 @@
-import * as net from "net";
-import { Buffer } from 'buffer';
-import { CA_MSG_HEADER_SIZE, CA_COMMANDS, CA_EXT_MSG_HEADER_SIZE, CA_MSG_HEADER_OFFSETS, CA_EXT_MSG_HEADER_OFFSETS, CA_MSG_HEADER_SIZES, CA_EXT_MSG_HEADER_SIZES, PVA_PROTOCOL_VERSION, PVA_MESSAGE_TYPE, PVA_MESSAGE_SEGMENT_TYPE, PVA_ENDIAN, PVA_MSG_HEADER_SIZE, PVA_MSG_HEADER_OFFSETS, PVA_MESSAGE_SOURCE } from "../Global/Constants";
-import { ENDIAN, readInt8, readUInt32, readUInt8, writeUInt32 } from '../PvaData/PvaMethods';
+import { Buffer } from "buffer";
+import {
+    CA_COMMANDS, CA_EXT_MSG_HEADER_OFFSETS, CA_EXT_MSG_HEADER_SIZE, CA_MSG_HEADER_OFFSETS, CA_MSG_HEADER_SIZE, CA_MSG_HEADER_SIZES,
+    MAX_PAYLOAD_SIZE, PVA_COMMANDS, PVA_ENDIAN, PVA_MESSAGE_SEGMENT_TYPE, PVA_MESSAGE_TYPE, PVA_MSG_HEADER_OFFSETS, PVA_MSG_HEADER_SIZE, PVA_PROTOCOL_VERSION,
+} from "./Constants";
+import { ENDIAN, readUInt32, readUInt8, writeUInt32 } from "../PvaData/PvaMethods";
 
 
 // ------------- log ---------------------
@@ -20,12 +22,6 @@ export class GlobalMethods {
     static logLevel: type_log_levels = type_log_levels.info;
 
 
-    static traceLog(...args: any[]) {
-        if (this.logLevel <= type_log_levels.trace) {
-            console.log(`\x1b[31m`, `[TRACE]:`, `\x1b[0m`, ...args);
-        }
-    }
-
     static debugLog(...args: any[]) {
         if (this.logLevel <= type_log_levels.debug) {
             console.log(`\x1b[36m`, `[DEBUG]:`, `\x1b[0m`, ...args);
@@ -38,21 +34,9 @@ export class GlobalMethods {
         }
     }
 
-    static warnLog(...args: any[]) {
-        if (this.logLevel <= type_log_levels.warn) {
-            console.log(`\x1b[33m`, `[WARN a]:`, `\x1b[0m`, ...args);
-        }
-    }
-
     static errorLog(...args: any[]) {
         if (this.logLevel <= type_log_levels.error) {
             console.log(`\x1b[31m`, `[ERROR]:`, `\x1b[0m`, ...args);
-        }
-    }
-
-    static fatalLog(...args: any[]) {
-        if (this.logLevel <= type_log_levels.fatal) {
-            console.log(`\x1b[31m`, `[FATAL]:`, `\x1b[0m`, ...args);
         }
     }
 }
@@ -60,12 +44,10 @@ export class GlobalMethods {
 // -------------------- ip address ---------------
 
 export function ipString2Int(ip: string): number | undefined {
-    const isValidIp = isIPaddr(ip);
-    if (isValidIp) {
-        return ip.split('.').reduce(function (ipInt, octet) { return (ipInt << 8) + parseInt(octet, 10) }, 0) >>> 0;
-    } else {
+    if (!isIPaddr(ip)) {
         return undefined;
     }
+    return ip.split(".").reduce((ipInt, octet) => (ipInt << 8) + parseInt(octet, 10), 0) >>> 0;
 }
 
 export function ipInt2String(ip: number): string {
@@ -77,155 +59,139 @@ export function ipInt2String(ip: number): string {
     return d;
 }
 
-export const isIPaddr = (ip: string) => {
-    // /^(25[0-5]|2[0-4]\d|1\d{2}|\d{1,2})(\.(25[0-5]|2[0-4]\d|1\d{2}|\d{1,2})){3}$/;
-    const regex = /^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/gi;
-    return regex.test(ip);
-}
+export const isIPaddr = (ip: string) => /^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])(\.(?!$)|$)){4}$/.test(ip);
 
 // -------------- buffer ----------------------
 
 /**
- * Calculate the size of the string block whose size is padded to multiple of 8
+ * Encode a string for a Channel Access message. The size is a multiple of 8, with at least one 0 at the end: a server closes 
+ * the connection when a user or host name does not end with 0.
  */
-export function getStringPaddedSize(str: string) {
-    let size = str.length;
-    if (size % 8 === 0) {
-        return size + 8;
-    }
-    else {
-        return Math.floor(Math.ceil(size / 8) * 8 + 0.01);
-    }
+export function encodePaddedString(str: string): Buffer {
+    const buffer = Buffer.alloc((Math.floor(Buffer.byteLength(str) / 8) + 1) * 8);
+    buffer.write(str);
+    return buffer;
+}
+
+// first byte of each PVA message
+export const PVA_MAGIC = 0xca;
+const EMPTY_BUFFER = Buffer.alloc(0);
+const LAST_CA_COMMAND = Math.max(...Object.values(CA_COMMANDS));
+
+/**
+ * Result of splitting a buffer to messages
+ */
+export type type_split_messages = {
+    // complete messages
+    messages: Buffer[],
+    // the rest, i.e. the beginning of an incomplete message
+    residualMessage: Buffer,
+    // smallest size of the residualMessage that can be a complete message
+    requiredSize: number,
+    // the data after the complete messages does not start with a valid header, it is dropped
+    isCorrupt: boolean,
 }
 
 /**
  * Split a message buffer to one or multiple Channel Access messages
  * 
  * The message buffer may come in with multiple CA messages together.
- * 
- * @returns {{ messages: Buffer[], residualMessage: Buffer }}
  */
-export function splitCaMessage(msg: Buffer): { messages: Buffer[], residualMessage: Buffer } {
-    let messages: Buffer[] = [];
-    let residualMessage: Buffer = Buffer.from("");
+export function splitCaMessage(msg: Buffer): type_split_messages {
+    const messages: Buffer[] = [];
+    let residualMessage: Buffer = EMPTY_BUFFER;
+    let requiredSize = CA_MSG_HEADER_SIZE;
+    let isCorrupt = false;
     let offset = 0;
 
     while (offset < msg.length) {
         const extendedMessageHeader = isExtendedMessageHeader(msg, offset);
-        let headerSize = extendedMessageHeader ? CA_EXT_MSG_HEADER_SIZE : CA_MSG_HEADER_SIZE;
+        const headerSize = extendedMessageHeader ? CA_EXT_MSG_HEADER_SIZE : CA_MSG_HEADER_SIZE;
 
         if (offset + headerSize > msg.length) {
             // header exceeds boundary
-            residualMessage = msg.slice(offset);
-            GlobalMethods.infoLog("Packet header over boundary! 1");
+            residualMessage = msg.subarray(offset);
+            requiredSize = headerSize;
             break;
         }
-        else {
-            // payload size
-            let payloadSize = 0;
-            const payloadSizeHeaderOffset = extendedMessageHeader ? CA_EXT_MSG_HEADER_OFFSETS.payloadSize : CA_MSG_HEADER_OFFSETS.payloadSize;
-            const payloadSizeHeaderSize = extendedMessageHeader ? CA_EXT_MSG_HEADER_SIZES.payloadSize : CA_MSG_HEADER_SIZES.payloadSize;
-            if (offset + payloadSizeHeaderOffset + payloadSizeHeaderSize > msg.length) {
-                residualMessage = msg.slice(offset);
-                GlobalMethods.infoLog("Packet header over boundary! 2");
-                break;
-            } else {
-                payloadSize = extendedMessageHeader ? msg.readUInt32BE(offset + payloadSizeHeaderOffset) : msg.readUInt16BE(offset + payloadSizeHeaderOffset);
-            }
 
-            if (offset + headerSize + payloadSize > msg.length) {
-                // payload exceeds boundary
-                residualMessage = msg.slice(offset);
-                GlobalMethods.infoLog("Packet payload over boundary! 3", offset, headerSize, payloadSize, msg.length);
-                break;
-            } else {
-                // normal case
-                let command = msg.readUInt16BE(offset + CA_MSG_HEADER_OFFSETS.command);
-                let version = msg.readUInt16BE(offset + CA_MSG_HEADER_OFFSETS.dataCount);
-                if (command === 0x00 && version === 0x00) {
-                    break;
-                }
-                messages.push(msg.slice(offset, offset + headerSize + payloadSize));
-                offset = offset + headerSize + payloadSize;
-            }
+        const command = msg.readUInt16BE(offset + CA_MSG_HEADER_OFFSETS.command);
+        const payloadSize = extendedMessageHeader ?
+            msg.readUInt32BE(offset + CA_EXT_MSG_HEADER_OFFSETS.payloadSize) :
+            msg.readUInt16BE(offset + CA_MSG_HEADER_OFFSETS.payloadSize);
+
+        // With a wrong size we would wait for the rest of a message that does not exist.
+        if (command > LAST_CA_COMMAND || payloadSize > MAX_PAYLOAD_SIZE) {
+            isCorrupt = true;
+            break;
         }
+
+        if (offset + headerSize + payloadSize > msg.length) {
+            // payload exceeds boundary
+            residualMessage = msg.subarray(offset);
+            requiredSize = headerSize + payloadSize;
+            break;
+        }
+
+        messages.push(msg.subarray(offset, offset + headerSize + payloadSize));
+        offset = offset + headerSize + payloadSize;
     }
-    return {
-        messages: messages,
-        residualMessage: residualMessage
-    };
+    return { messages, residualMessage, requiredSize, isCorrupt };
 }
 
-
-export function splitPvaMessage(msg: Buffer, protocol: "udp" | "tcp", endian: ENDIAN): { messages: Buffer[], residualMessage: Buffer } {
-    let messages: Buffer[] = [];
-    let residualMessage: Buffer = Buffer.from("");
+/**
+ * Split a message buffer to one or multiple PV Access messages
+ * 
+ * Each header tells the byte order of its own payload size.
+ */
+export function splitPvaMessage(msg: Buffer): type_split_messages {
+    const messages: Buffer[] = [];
+    let residualMessage: Buffer = EMPTY_BUFFER;
+    let requiredSize = PVA_MSG_HEADER_SIZE;
+    let isCorrupt = false;
     let offset = 0;
 
-    // udp always use the current message's endian
-    if (protocol === "udp") {
-        endian = readPvaEndian(msg, 0);
-    }
-
     while (offset < msg.length) {
-        let headerSize = PVA_MSG_HEADER_SIZE;
-
-        if (offset + headerSize > msg.length) {
+        if (offset + PVA_MSG_HEADER_SIZE > msg.length) {
             // header exceeds boundary
-            residualMessage = msg.slice(offset);
-            GlobalMethods.infoLog("Packet header over boundary!");
+            residualMessage = msg.subarray(offset);
             break;
         }
-        else {
-            // payload size
-            let payloadSize = readPvaPayloadSize(msg, offset, endian);
 
-            // CONTROL message's payload size section is implemented with other info, not the payload size
-            // its payload size is always 0
-            const messageType = readPvaMessageType(msg, offset);
-            if (messageType === PVA_MESSAGE_TYPE.CONTROL) {
-                payloadSize = 0;
-            }
-
-            if (offset + headerSize + payloadSize > msg.length) {
-                // payload exceeds boundary
-                residualMessage = msg.slice(offset);
-                GlobalMethods.infoLog("Packet payload over boundary!");
-                break;
-            } else {
-                // normal case
-                // must start from a magic number
-                const magicNumber = readUInt8(msg, offset, endian);
-                if (magicNumber !== 0xca) {
-                    // ignore all rest of the messages
-                    break;
-                }
-                messages.push(msg.slice(offset, offset + headerSize + payloadSize));
-                offset = offset + headerSize + payloadSize;
-            }
+        // must start with the magic number and a version. Check it before the payload size is used: with a 
+        // wrong size we would wait for the rest of a message that does not exist.
+        if (msg[offset + PVA_MSG_HEADER_OFFSETS.magic] !== PVA_MAGIC || msg[offset + PVA_MSG_HEADER_OFFSETS.version] === 0) {
+            isCorrupt = true;
+            break;
         }
+
+        // CONTROL message's payload size section is implemented with other info, not the payload size
+        // its payload size is always 0
+        const payloadSize = readPvaMessageType(msg, offset) === PVA_MESSAGE_TYPE.CONTROL ?
+            0 : readPvaPayloadSize(msg, offset, readPvaEndian(msg, offset));
+
+        if (payloadSize > MAX_PAYLOAD_SIZE) {
+            isCorrupt = true;
+            break;
+        }
+
+        if (offset + PVA_MSG_HEADER_SIZE + payloadSize > msg.length) {
+            // payload exceeds boundary
+            residualMessage = msg.subarray(offset);
+            requiredSize = PVA_MSG_HEADER_SIZE + payloadSize;
+            break;
+        }
+
+        messages.push(msg.subarray(offset, offset + PVA_MSG_HEADER_SIZE + payloadSize));
+        offset = offset + PVA_MSG_HEADER_SIZE + payloadSize;
     }
 
-    return {
-        messages: messages,
-        residualMessage: residualMessage
-    };
+    return { messages, residualMessage, requiredSize, isCorrupt };
 }
 
-export function isExtendedMessageHeader(msg: Buffer, offset: number) {
-    try {
-        let payloadSize = msg.readUInt16BE(offset + CA_MSG_HEADER_OFFSETS.payloadSize);
-        // extended header 
-        if (payloadSize === 0xFFFF) {
-            return true;
-        }
-        else {
-            return false;
-        }
-    } catch (e) {
-        // readUInt16BE() throws if reading range exceeds size
-        return false;
-    }
+function isExtendedMessageHeader(msg: Buffer, offset: number) {
+    // the 2 bytes of the payload size, undefined after the end of the message
+    return msg[offset + CA_MSG_HEADER_OFFSETS.payloadSize] === 0xff && msg[offset + CA_MSG_HEADER_OFFSETS.payloadSize + 1] === 0xff;
 }
 
 /**
@@ -259,70 +225,35 @@ export function generateCAHeader(command: number, payloadSize: number, dataType:
 }
 
 export const readCaHeader = (message: Buffer, bufferOffset: number = 0) => {
-    let HEADER_OFFSETS = isExtendedMessageHeader(message, bufferOffset) ? CA_EXT_MSG_HEADER_OFFSETS : CA_MSG_HEADER_OFFSETS;
-
-    if (isExtendedMessageHeader(message, bufferOffset) === false) {
-        return {
-            command: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.command),
-            payloadSize: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.payloadSize),
-            dataType: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.dataType),
-            dataCount: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.dataCount),
-            parameter1: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.parameter1),
-            parameter2: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.parameter2),
-            headerSize: CA_MSG_HEADER_SIZE,
-        }
-    } else {
-        return {
-            command: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.command),
-            payloadSize: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.payloadSize),
-            dataType: message.readUInt16BE(bufferOffset + HEADER_OFFSETS.dataType),
-            dataCount: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.dataCount),
-            parameter1: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.parameter1),
-            parameter2: message.readUInt32BE(bufferOffset + HEADER_OFFSETS.parameter2),
-            headerSize: CA_EXT_MSG_HEADER_SIZE,
-        }
-    }
+    const isExtended = isExtendedMessageHeader(message, bufferOffset);
+    const offsets = isExtended ? CA_EXT_MSG_HEADER_OFFSETS : CA_MSG_HEADER_OFFSETS;
+    return {
+        command: message.readUInt16BE(bufferOffset + offsets.command),
+        payloadSize: isExtended ? message.readUInt32BE(bufferOffset + offsets.payloadSize) : message.readUInt16BE(bufferOffset + offsets.payloadSize),
+        dataType: message.readUInt16BE(bufferOffset + offsets.dataType),
+        dataCount: isExtended ? message.readUInt32BE(bufferOffset + offsets.dataCount) : message.readUInt16BE(bufferOffset + offsets.dataCount),
+        parameter1: message.readUInt32BE(bufferOffset + offsets.parameter1),
+        parameter2: message.readUInt32BE(bufferOffset + offsets.parameter2),
+        headerSize: isExtended ? CA_EXT_MSG_HEADER_SIZE : CA_MSG_HEADER_SIZE,
+    };
 }
 
 /**
- * Generate a PVA message header. Payload size is not encoded
- * 
- * Endian is BIG
- * 
- * Version 2
- * 
- * 
- * 
+ * Generate a PVA application message from its payload.
  */
-export function generatePvaHeader(command: number, messageType: PVA_MESSAGE_TYPE, segmentType: PVA_MESSAGE_SEGMENT_TYPE, endian: ENDIAN) {
-    const buffer = Buffer.alloc(8);
-
-    // magic number
-    buffer.writeUInt8(0xca, 0);
-
-    // pva version
-    buffer.writeUInt8(PVA_PROTOCOL_VERSION, 1);
-
-    // flags
-    const messageTypeBit = messageType.valueOf();
-    const segmentTypeBits = segmentType.valueOf();
-    const messageSourceBit = 0; // always from client
-    const endianBit = endian === ENDIAN.LITTLE ? 0x0 : 0x1;
-    const flag = 0b00000000 | (messageTypeBit & 0xff) | (segmentTypeBits & 0xff) << 4 | (messageSourceBit & 0xff) << 6 | (endianBit & 0xff) << 7;
-    buffer.writeUInt8(flag, 2);
-
-    // command
-    buffer.writeUInt8(command, 3);
-
-    // payload size is 0 at this moment
-
-    return buffer;
+export function generatePvaMessage(command: PVA_COMMANDS, endian: ENDIAN, ...payload: Buffer[]): Buffer {
+    const header = Buffer.alloc(PVA_MSG_HEADER_SIZE);
+    header[PVA_MSG_HEADER_OFFSETS.magic] = PVA_MAGIC;
+    header[PVA_MSG_HEADER_OFFSETS.version] = PVA_PROTOCOL_VERSION;
+    // an application message, not segmented, from the client
+    header[PVA_MSG_HEADER_OFFSETS.flags] = endian === ENDIAN.BIG ? 0x80 : 0x00;
+    header[PVA_MSG_HEADER_OFFSETS.command] = command;
+    setPayloadSizeInPvaHeader(header, payload.reduce((size, part) => size + part.length, 0), endian);
+    return Buffer.concat([header, ...payload]);
 }
 
-
-export function setPayloadSizeInPvaHeader(buffer: Buffer, payloadSize: number, endian: ENDIAN) {
-    const flag = buffer.toJSON().data[2];
-    writeUInt32(payloadSize, buffer, 4, endian);
+export function setPayloadSizeInPvaHeader(header: Buffer, payloadSize: number, endian: ENDIAN) {
+    writeUInt32(payloadSize, header, PVA_MSG_HEADER_OFFSETS.payloadSize, endian);
 }
 
 
@@ -367,6 +298,7 @@ const PVA_APPLICATION_COMMANDS_INV: Record<string, string> = {
     0X04: "PVA_PROTO_SEARCH_RESPONSE",
     0X07: "PVA_PROTO_CREATE_CHANNEL",
     0X08: "PVA_PROTO_DESTROY_CHANNEL",
+    0X09: "PVA_PROTO_CONNECTION_VALIDATED",
     0X0A: "PVA_PROTO_CHANNEL_GET",
     0X0B: "PVA_PROTO_CHANNEL_PUT",
     0X0C: "PVA_PROTO_CHANNEL_PUT_GET",
@@ -616,42 +548,27 @@ const msgNames: Record<string, Record<string, string>> = {
     },
 };
 
-export const printMsg = (
-    msg: Buffer,
-    info: Record<string, any> = {},
-    sendOrReceive: string = "Sending",
-    showRawMsg: boolean = false,
-    showAnyway: boolean = false) => {
-    if (msg[0] === 0xca) {
-        printPvaMsg(msg, info, sendOrReceive, showRawMsg, showAnyway);
-    } else {
-        printCaMsg(msg, info, sendOrReceive, showRawMsg, showAnyway);
+/**
+ * Print a CA or PVA message, only for the log levels "trace" and "debug".
+ */
+export const printMsg = (msg: Buffer, info: Record<string, any>, sendOrReceive: string) => {
+    if (GlobalMethods.logLevel >= type_log_levels.info) {
+        return;
     }
-
+    if (msg[0] === PVA_MAGIC) {
+        printPvaMsg(msg, info, sendOrReceive);
+    } else {
+        printCaMsg(msg, info, sendOrReceive);
+    }
 }
 
-export const printCaMsg = (
-    msg: Buffer,
-    info: Record<string, any> = {},
-    sendOrReceive: string = "Sending",
-    showRawMsg: boolean = false,
-    showAnyway: boolean = false
-) => {
-    if (!showAnyway) {
-        if (GlobalMethods.logLevel >= type_log_levels.info) {
-            return;
-        }
-    }
-
+const printCaMsg = (msg: Buffer, info: Record<string, any>, sendOrReceive: string) => {
     if (msg.length < CA_MSG_HEADER_SIZE) {
         console.log(`Unknown packet: ${msg.toString("hex")}`, info);
         return;
     }
     try {
-        let msgStr = msg.toString("hex");
-        if (showRawMsg) {
-            console.log(msgStr);
-        }
+        const msgStr = msg.toString("hex");
         const command = msg.readUInt16BE(CA_MSG_HEADER_OFFSETS.command);
         const commandName = CA_COMMANDS_INV[command.toString()];
         if (commandName === undefined) {
@@ -691,22 +608,7 @@ export const printCaMsg = (
     }
 };
 
-export const printPvaMsg = (
-    msg: Buffer,
-    info: Record<string, any> = {},
-    sendOrReceive: string = "Sending",
-    showRawMsg: boolean = false,
-    showAnyway: boolean = false
-) => {
-    if (!showAnyway) {
-        if (GlobalMethods.logLevel >= type_log_levels.info) {
-            return;
-        }
-    }
-
-    if (msg[0] !== 0xca) {
-        return;
-    }
+const printPvaMsg = (msg: Buffer, info: Record<string, any>, sendOrReceive: string) => {
     let tmp: Record<string, any> = {};
     tmp["version"] = msg[1];
     const msgType = (msg[2] & 0x01) === 0 ? "Application message" : "Control message";
@@ -735,7 +637,7 @@ export const printPvaMsg = (
     console.log(tmp);
     if (payloadSize > 0) {
         console.log("Payload:");
-        console.log(msg.slice(8));
+        console.log(msg.subarray(PVA_MSG_HEADER_SIZE));
     }
     console.log("-- Package ends -- ");
     console.log("");
@@ -744,33 +646,7 @@ export const printPvaMsg = (
 
 // --------------- others ----------------
 
-export function isInBrowser() {
-    if (typeof window === 'undefined') {
-        GlobalMethods.infoLog("Running locally in node.js");
-        return false;
-    } else {
-        GlobalMethods.infoLog("Running in web brwoser");
-        return true;
-    }
-}
-
-export const isPowerOfTwo = (n: number) => {
-    let cnt = 0;
-    while (n > 0) {
-        if ((n & 1) == 1) {
-            cnt++; // if n&1 == 1 keep incrementing cnt
-            // variable
-        }
-        n = n >> 1; // keep dividing n by 2 using right
-        // shift operator
-    }
-    if (cnt == 1) {
-        // if cnt = 1 only then it is power of 2
-        return true;
-    }
-    return false;
-};
-
+export const isPowerOfTwo = (n: number) => n > 0 && (n & (n - 1)) === 0;
 
 export function ipv4ToIpv6HexArray(ipv4: string) {
     // Split the IPv4 address into its octets
@@ -819,8 +695,8 @@ export function ipv6NumberArrayToString(hexArray: number[]) {
         for (let i = 0; i < ipv6Buffer.length; i += 2) {
             parts.push(ipv6Buffer.readUInt16BE(i).toString(16));
         }
-        return parts.join(':').replace(/(:0+)+/g, '::').replace(/:{3,}/g, '::');
-
+        // only one group of zeros can be left out
+        return parts.join(':').replace(/(^|:)0(:0)+(:|$)/, '::');
     }
 }
 
@@ -863,16 +739,6 @@ export function readPvaSegmentation(message: Buffer, offset: number) {
     }
 }
 
-
-export function readPvaMessageSource(message: Buffer, offset: number) {
-    const flags = readPvaFlags(message, offset);
-    const source = (flags >> 6) & 0x01;
-    if (source === 0x00) {
-        return PVA_MESSAGE_SOURCE.CLIENT;
-    } else {
-        return PVA_MESSAGE_SOURCE.SERVER;
-    }
-}
 
 export function readPvaEndian(message: Buffer, offset: number) {
     const flags = readPvaFlags(message, offset);

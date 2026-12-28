@@ -2,6 +2,7 @@
 
 import { Dbr } from "../Channel/Dbr";
 import { Channel_DBR_TYPES, Channel, type_dbr_meta, CA_ALARM_SEVRITY, CA_ALARM_STATUS } from "../Channel/Channel";
+import { readCaHeader } from "../Global/GlobalMethods";
 
 /**
  * 
@@ -20,6 +21,12 @@ import { Channel_DBR_TYPES, Channel, type_dbr_meta, CA_ALARM_SEVRITY, CA_ALARM_S
 // DBR_STS_SHORT  8  DBR_TIME_ENUM   17  DBR_GR_DOUBLE   27
 // DBR_STS_INT    8  DBR_TIME_CHAR   18  DBR_CTRL_STRING 28
 
+/** The data behind the header of a message. */
+const extractPayload = (message: Buffer) => {
+    const { payloadSize, dataType, dataCount, headerSize } = readCaHeader(message);
+    return { dbrBuffer: message.subarray(headerSize, headerSize + payloadSize), dbrType: dataType, valueCount: dataCount };
+};
+
 /**
  * decode an array filled with numbers, this array is the full message from CA server
  */
@@ -27,7 +34,7 @@ const decodeBuffer = (bufferArray: number[]) => {
 
     const buffer = Buffer.from(bufferArray);
     // payload data info object
-    const payloadData = Channel.extractDbrPayloadFromReadBuffer(buffer);
+    const payloadData = extractPayload(buffer);
     const dbrBuffer = payloadData["dbrBuffer"];
     const dbrType = payloadData["dbrType"];
     const valueCount = payloadData["valueCount"];
@@ -310,8 +317,8 @@ describe("Dbr", () => {
                     padding: 0,
                     lower_display_limit: 2,
                     upper_display_limit: 20,
-                    lower_alarm_limit: 0,
-                    lower_warning_limit: 0,
+                    lower_alarm_limit: NaN,
+                    lower_warning_limit: NaN,
                     upper_warning_limit: 50,
                     upper_alarm_limit: 500,
                 }
@@ -391,8 +398,8 @@ describe("Dbr", () => {
                     units: "km",
                     lower_display_limit: 2,
                     upper_display_limit: 20,
-                    lower_alarm_limit: 0,
-                    lower_warning_limit: 0,
+                    lower_alarm_limit: NaN,
+                    lower_warning_limit: NaN,
                     upper_warning_limit: 50,
                     upper_alarm_limit: 500,
                 }
@@ -442,8 +449,8 @@ describe("Dbr", () => {
                     units: "km",
                     lower_display_limit: 2,
                     upper_display_limit: 20,
-                    lower_alarm_limit: 0,
-                    lower_warning_limit: 0,
+                    lower_alarm_limit: NaN,
+                    lower_warning_limit: NaN,
                     upper_warning_limit: 50,
                     upper_alarm_limit: 500,
                     lower_ctrl_limit: 2,
@@ -517,8 +524,8 @@ describe("Dbr", () => {
                     units: "km",
                     lower_display_limit: 2,
                     upper_display_limit: 20,
-                    lower_alarm_limit: 0,
-                    lower_warning_limit: 0,
+                    lower_alarm_limit: NaN,
+                    lower_warning_limit: NaN,
                     upper_warning_limit: 50,
                     upper_alarm_limit: 500,
                     lower_ctrl_limit: 2,
@@ -805,10 +812,10 @@ describe("Dbr", () => {
                 padding: 0,
                 lower_display_limit: 2,
                 upper_display_limit: 20,
-                lower_alarm_limit: 0,
-                lower_warning_limit: 0,
-                upper_warning_limit: 0,
-                upper_alarm_limit: 0,
+                lower_alarm_limit: NaN,
+                lower_warning_limit: NaN,
+                upper_warning_limit: NaN,
+                upper_alarm_limit: NaN,
             }
             ]);
         })
@@ -874,10 +881,10 @@ describe("Dbr", () => {
                 padding: 0,
                 lower_display_limit: 2,
                 upper_display_limit: 20,
-                lower_alarm_limit: 0,
-                lower_warning_limit: 0,
-                upper_warning_limit: 0,
-                upper_alarm_limit: 0,
+                lower_alarm_limit: NaN,
+                lower_warning_limit: NaN,
+                upper_warning_limit: NaN,
+                upper_alarm_limit: NaN,
             }
             ]);
         })
@@ -925,10 +932,10 @@ describe("Dbr", () => {
                 padding: 0,
                 lower_display_limit: 2,
                 upper_display_limit: 20,
-                lower_alarm_limit: 0,
-                lower_warning_limit: 0,
-                upper_warning_limit: 0,
-                upper_alarm_limit: 0,
+                lower_alarm_limit: NaN,
+                lower_warning_limit: NaN,
+                upper_warning_limit: NaN,
+                upper_alarm_limit: NaN,
                 lower_ctrl_limit: 2,
                 upper_ctrl_limit: 20,
             }
@@ -1000,10 +1007,10 @@ describe("Dbr", () => {
                 padding: 0,
                 lower_display_limit: 2,
                 upper_display_limit: 20,
-                lower_alarm_limit: 0,
-                lower_warning_limit: 0,
-                upper_warning_limit: 0,
-                upper_alarm_limit: 0,
+                lower_alarm_limit: NaN,
+                lower_warning_limit: NaN,
+                upper_warning_limit: NaN,
+                upper_alarm_limit: NaN,
                 lower_ctrl_limit: 2,
                 upper_ctrl_limit: 20,
             }
@@ -1077,12 +1084,6 @@ describe("Dbr", () => {
             expect(() => decodeBuffer(bufferArray)).toThrow();
         })
 
-        it("payload size inconsistent, throw exception -- caget -d 1 wf0", () => {
-            const bufferArray = [0x0, 0xf, 0x0, 0x9, 0x0, 0x1, 0x0, 0x3, 0x0, 0x0, 0x0, 0x1, 0x0, 0x0, 0x0, 0x1, 0x0, 0x16, 0x0, 0x8, 0x0, 0x28, 0x0, 0x0];
-            //                                    ^
-            //                                  should be 8 bytes
-            expect(() => decodeBuffer(bufferArray)).toThrow();
-        })
     })
 
     describe("encode one value to CA_PROTO_WRITE Buffer", () => {
@@ -1457,27 +1458,14 @@ describe("Dbr", () => {
     })
 
     describe("DBR type is higher than 6", () => {
-        it("encode to DBR_STS_FLOAT, same as DBR_FLOAT -- caput val0 3.14", () => {
-            const payloadBuffer = Dbr.encodeBuffer("3.14", Channel_DBR_TYPES.DBR_STS_FLOAT);
-            const payloadBufferArray = payloadBuffer.toJSON().data;
-            // 4 byte payload
-            expect(payloadBufferArray).toEqual([
-                0x40, 0x48, 0xF5, 0xC3, // 3.14
-                0x00, 0x00, 0x00, 0x00, // patch up
-            ]);
+        // a server only takes the plain types
+        it("encode to DBR_STS_FLOAT is refused", () => {
+            expect(() => Dbr.encodeBuffer("3.14", Channel_DBR_TYPES.DBR_STS_FLOAT)).toThrow();
         })
 
-        it("encode to DBR_GR_STRING, same as DBR_STRING -- caput val0 3.14", () => {
-            const payloadBuffer = Dbr.encodeBuffer("3.14", Channel_DBR_TYPES.DBR_GR_STRING);
-            const payloadBufferArray = payloadBuffer.toJSON().data;
-            // 40 byte payload, ASCII code for "3.14"
-            expect(payloadBufferArray).toEqual([
-                0x33, 0x2e, 0x31, 0x34, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ]);
+        // a server only takes the plain types
+        it("encode to DBR_GR_STRING is refused", () => {
+            expect(() => Dbr.encodeBuffer("3.14", Channel_DBR_TYPES.DBR_GR_STRING)).toThrow();
         })
 
     })

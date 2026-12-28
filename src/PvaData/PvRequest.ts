@@ -1,15 +1,12 @@
 import { encodeBitSets, encodeData } from "./DataEncoder";
-import { type_typeIndex, checkDataAndType, SIZE_TYPE, typeIndexEnum } from "./PvaData_typeEncoding";
-import { createSizeBuffer, encodeSize, ENDIAN, writeDouble, writeFloat, writeInt16, writeInt32, writeInt64, writeInt8, writeUInt16, writeUInt32, writeUInt64, writeUInt8 } from "./PvaMethods";
-import { reduceStructTypeWithBitSets } from "./TypeDecoder";
-import { encodeType } from "./TypeEncoder";
+import { typeIndexEnum } from "./PvaData_typeEncoding";
+import { ENDIAN, setField } from "./PvaMethods";
+import { countBits, reduceStructTypeWithBitSets } from "./TypeDecoder";
 
 
 export class PvRequest {
 
     // -------------------- encode/decode pv request string -------------------
-
-    static recordDataBufferArray: Buffer[] = [];
 
     /**
      * Decode a PV request string, obtain the type defined by this pv request 
@@ -29,8 +26,7 @@ export class PvRequest {
      *                                    from the "record" part of the pv request
      * 
      */
-    static decodePvRequest = (pvRequestString: string, endian: ENDIAN) => {
-        this.recordDataBufferArray.length = 0;
+    static decodePvRequest = (pvRequestString: string) => {
 
         const type: Record<string, any> = {
             typeIndex: "0x80",
@@ -40,75 +36,39 @@ export class PvRequest {
 
         const data: Record<string, any> = {};
 
+        const str = pvRequestString.replaceAll(/\s+/g, "");
+
         // special case, empty pvRequestString
         // it can be correctly encoded using the code below, but there are additional fields
         // added to the buffer, instead, we can simply use an empty type defined above to represent it
-        if (pvRequestString.replaceAll(/\s+/g, "") === "") {
+        if (str === "") {
             return {
                 type: type,
-                value: {},
+                value: data,
             };
         }
 
-        const str = pvRequestString.replaceAll(/\s+/g, "");
-        if (str.startsWith("record[")) {
-            // find the contents inside []
-            const start = 7; // after "record["
-            const end = str.indexOf("]");
-            const recordTypeAndData = this.extractPvRequestRecordTypeAndData(str.substring(start, end), endian);
-            const recordType = recordTypeAndData["type"];
-            const recordData = recordTypeAndData["data"];
-            type["fields"]["record"] = recordType;
-            data["record"] = recordData;
-
-            // field() is after record[], no comma in between
-            if (str.substring(end + 1, end + 1 + 6) === "field(") {
-                const fieldStart = end + 1 + 6; // after "field("
-                const fieldEnd = str.indexOf(")");
-                const fieldTypeAndData = this.extractPvRequestFieldTypeAndData(str.substring(fieldStart, fieldEnd), endian);
-                const fieldType = fieldTypeAndData["type"];
-                const fieldData = fieldTypeAndData["data"];
-                type["fields"]["field"] = fieldType;
-                data["field"] = fieldData;
-            }
-        } else if (str.startsWith("field(")) {
-            const start = 6;
-            const end = str.indexOf(")");
-            const fieldTypeAndData = this.extractPvRequestFieldTypeAndData(str.substring(start, end), endian);
-            const fieldType = fieldTypeAndData["type"];
-            const fieldData = fieldTypeAndData["data"];
-            type["fields"]["field"] = fieldType;
-            data["field"] = fieldData;
-        } else {
-            const start = 0;
-            const end = str.length;
-            const fieldTypeAndData = this.extractPvRequestFieldTypeAndData(str.substring(start, end), endian, true);
-            const fieldType = fieldTypeAndData["type"];
-            const fieldData = fieldTypeAndData["data"];
-            type["fields"]["field"] = fieldType;
-            data["field"] = fieldData;
+        // field() is after record[], no comma in between
+        const recordPart = /^record\[([^[\]]*)\](?=field\(|$)/.exec(str);
+        const fieldPart = str.substring(recordPart?.[0].length ?? 0);
+        const fieldStr = this.removeFieldBrackets(fieldPart);
+        if (!this.isFieldList(fieldStr)) {
+            throw new Error(`PV request "${pvRequestString}" is not valid`);
         }
 
-            // the number of pv request data tips ({}) should be the same as the number of pv requests
-            // otherwise it means there are overlapped pv requests, which is not allowed
-            const regex = /(?:record)?\[.*?\],?/g; // remove all record[...], where "record" and "," are optional
-            const pvRequestStringTmp = pvRequestString.replace(regex, ''); // it only contains "field()"-related stuff
+        if (recordPart !== null) {
+            const record = this.extractPvRequestRecordTypeAndData(recordPart[1]);
+            type["fields"]["record"] = record["type"];
+            data["record"] = record["data"];
+        }
 
-            const pvRequestStrs = this.splitPvRequestStr(pvRequestStringTmp);
-            let numberOfRequest = 0;
-            for (let pvRequestStr of pvRequestStrs) {
-                const match = pvRequestStr.match(/\,/g);
-                if (match !== null) {
-                    numberOfRequest = numberOfRequest + match.length + 1;
-                } else {
-                    numberOfRequest = numberOfRequest + 1;
-                }
-            }
-            let numberOfTips = this.countPvRequestDataTips(data);
-            // "" is a special pv request
-            if (numberOfRequest !== numberOfTips && pvRequestStringTmp !== "") {
-                throw new Error("")
-            }
+        if (fieldPart !== "") {
+            // options in [] do not matter for the overlapping
+            this.checkOverlappedFields(this.obtainFieldPaths(fieldStr.replaceAll(/\[.*?\]/g, "")), pvRequestString);
+            const field = this.extractPvRequestFieldTypeAndData(fieldStr);
+            type["fields"]["field"] = field["type"];
+            data["field"] = field["data"];
+        }
 
         return {
             type: type,
@@ -117,22 +77,62 @@ export class PvRequest {
 
     }
 
-    static countPvRequestDataTips = (data: any) => {
-        let numberOfTips = 0;
-        for (let dataField of Object.values(data)) {
-            if (typeof dataField === "object") {
-                if (Object.keys(dataField as any).length === 0) {
-                    numberOfTips++;
-                } else {
-                    numberOfTips = numberOfTips + this.countPvRequestDataTips(dataField);
-                }
-            }
+    /**
+     * "field(value,alarm)" --> "value,alarm"
+     */
+    private static removeFieldBrackets = (str: string): string => {
+        return /^field\(.*\)$/.test(str) ? str.slice("field(".length, -1) : str;
+    }
+
+    /**
+     * If the text is empty or a list like "value,timeStamp[a=b]{nanoseconds,userTag},alarm.severity".
+     *
+     * In any other text a name could get lost. A request without any name asks for all fields of the PV.
+     */
+    private static isFieldList = (str: string): boolean => {
+        const name = "[^\\[\\]{}(),.]+";
+        const path = `${name}(\\.${name})*`;
+        const list = `(${path}(,${path})*,?)?`;
+        // both follow a name, and only a separator can come after them
+        const options = /(?<=[^,.{])\[[^[\]]*\](?=[,.{}]|$)/g;
+        const innerList = new RegExp(`(?<=[^,.{])\\{${list}\\}(?=[,.{}]|$)`, "g");
+        let rest = str.replaceAll(options, "");
+        while (rest.search(innerList) !== -1) {
+            rest = rest.replaceAll(innerList, "");
         }
-        return numberOfTips;
+        return new RegExp(`^${list}$`).test(rest);
+    }
+
+    /**
+     * "value,timeStamp{nanoseconds,userTag},alarm.severity" --> 
+     * [["value"], ["timeStamp", "nanoseconds"], ["timeStamp", "userTag"], ["alarm", "severity"]]
+     */
+    private static obtainFieldPaths = (str: string): string[][] => {
+        return this.splitPvRequestStr(str).flatMap(requestStr => {
+            const start = requestStr.indexOf("{");
+            if (start === -1) {
+                return [[requestStr]];
+            }
+            const fieldName = requestStr.substring(0, start);
+            const subFieldsStr = requestStr.substring(start + 1, requestStr.lastIndexOf("}"));
+            return this.obtainFieldPaths(subFieldsStr).map(path => [fieldName, ...path]);
+        });
+    }
+
+    /**
+     * @throws when a field is requested twice, for example "alarm,alarm.severity"
+     */
+    private static checkOverlappedFields = (fieldPaths: string[][], pvRequestString: string) => {
+        const names = fieldPaths.map(path => path.join("."));
+        names.forEach((name, ii) => {
+            if (names.some((other, jj) => ii !== jj && (other === name || other.startsWith(`${name}.`)))) {
+                throw new Error(`PV request "${pvRequestString}" asks for the field "${name}" more than once`);
+            }
+        });
     }
 
     static encodePvRequest = (pvRequestString: string, endian: ENDIAN) => {
-        const typeAndValue = this.decodePvRequest(pvRequestString, endian);
+        const typeAndValue = this.decodePvRequest(pvRequestString);
         return encodeData({ typeIndex: typeIndexEnum.complex_scalar_variantUnion, }, typeAndValue, endian);
     }
 
@@ -149,7 +149,7 @@ export class PvRequest {
      * If this pv request record is on the top level, we need to add 
      * 
      */
-    private static extractPvRequestRecordTypeAndData = (str: string, endian: ENDIAN) => {
+    private static extractPvRequestRecordTypeAndData = (str: string) => {
 
         const typeOptions: Record<string, any> = {};
         const dataOptions: Record<string, any> = {};
@@ -179,17 +179,12 @@ export class PvRequest {
             dataOptions[key] = dataValue; // modify options object
         }
 
-        const dataBuffer = encodeData(type, data, endian);
-        this.recordDataBufferArray.push(dataBuffer);
-
         return {
             type: type,
             data: data,
         };
 
     }
-
-
 
     // -------- field(...) --------
 
@@ -202,10 +197,7 @@ export class PvRequest {
      * 
      * "power.value" === "field(power{value})" === "field(power.value)"
      */
-
-    static dataTmp: Record<string, any> = {};
-
-    private static extractPvRequestFieldTypeAndData = (str: string, endian: ENDIAN, topLevel: boolean = false) => {
+    private static extractPvRequestFieldTypeAndData = (str: string) => {
         const requestStrs = this.splitPvRequestStr(str);
         const type: Record<string, any> = {
             typeIndex: "0x80",
@@ -228,9 +220,6 @@ export class PvRequest {
             let squareBracketStart = 0; // top-level square bracket starting position
             let curlyBracketStart = 0; // top-level square bracket starting position
 
-            const subFieldType: Record<string, any> = { typeIndex: "0x80", name: "", fields: {} };
-            const subFieldData: Record<string, any> = {};
-
             for (let ii = 0; ii < requestStr.length; ii++) {
 
                 // encounter any bracket or reach the end of the string
@@ -242,13 +231,9 @@ export class PvRequest {
                             ii++;
                         }
                         fieldName = requestStr.substring(0, ii);
-                        if (type["fields"][fieldName] === undefined) {
-                            type["fields"][fieldName] = JSON.parse(JSON.stringify(subFieldType));
-
-                        }
-
-                        if (data[fieldName] === undefined) {
-                            data[fieldName] = subFieldData;
+                        if (!Object.hasOwn(data, fieldName)) {
+                            setField(type["fields"], fieldName, { typeIndex: "0x80", name: "", fields: {} });
+                            setField(data, fieldName, {});
                         }
                     }
 
@@ -272,7 +257,7 @@ export class PvRequest {
                     if (requestStr[ii] == "}" && squareBracketCount === 0 && curlyBracketCount === 0) {
                         // end of top-level {}
                         const childStr = requestStr.substring(curlyBracketStart + 1, ii);
-                        const fieldTypeAndData = this.extractPvRequestFieldTypeAndData(childStr, endian);
+                        const fieldTypeAndData = this.extractPvRequestFieldTypeAndData(childStr);
                         const fieldType = fieldTypeAndData["type"]["fields"];
                         const fieldData = fieldTypeAndData["data"];
                         type["fields"][fieldName]["fields"] = this.deepMerge(type["fields"][fieldName]["fields"], fieldType);
@@ -280,11 +265,11 @@ export class PvRequest {
                     } else if (requestStr[ii] == "]" && squareBracketCount === 0 && curlyBracketCount === 0) {
                         // end of top-level []
                         const childStr = requestStr.substring(squareBracketStart + 1, ii);
-                        const recordTypeAndData = this.extractPvRequestRecordTypeAndData(childStr, endian);
+                        const recordTypeAndData = this.extractPvRequestRecordTypeAndData(childStr);
                         const recordType = recordTypeAndData["type"];
                         const recordData = recordTypeAndData["data"];
-                        subFieldType["fields"]["_options"] = recordType["fields"]["_options"];
-                        subFieldData["_options"] = recordData["_options"];
+                        type["fields"][fieldName]["fields"]["_options"] = recordType["fields"]["_options"];
+                        data[fieldName]["_options"] = recordData["_options"];
                     }
                 }
 
@@ -301,7 +286,7 @@ export class PvRequest {
 
         for (const key in obj2) {
             if (obj2[key] && typeof obj2[key] === 'object') {
-                result[key] = this.deepMerge(obj1[key] || {}, obj2[key]);
+                setField(result, key, this.deepMerge(obj1[key] || {}, obj2[key]));
             } else {
                 result[key] = obj2[key];
             }
@@ -309,10 +294,6 @@ export class PvRequest {
 
         return result;
     }
-
-
-
-
 
     private static splitPvRequestStr = (str: string) => {
 
@@ -361,174 +342,89 @@ export class PvRequest {
         return result;
     }
 
-    // ------------------------- create  -------------------------------------
-
-    static bitsetIndex = 0;
-    static bitsetResult: number[] = [];
-    static valuesIndex: number = 0;
-    static dataKeyTmp: string[] = [];
-    static fullTypeBitSets: number[] = [];
-    static fullTypeBitSetIndex: number = 0;
-    static typeFieldNamesTmp: string[] = [];
+    // ------------------- values of a PUT request ---------------------------
 
     /**
      * Create a buffer that holds 
      * 
-     *  (1) the bitsets for a pv request data struct and 
+     *  (1) the bitsets, i.e. the numbers of the requested fields in the PV's type, and 
      * 
-     *  (2) the pv request data struct that is assigned with values
+     *  (2) the values of these fields
      * 
-     * For the first one, the bit sets is 
+     * @param {string} pvRequest fields that are written, for example "value" or "control.limitLow,control.limitHigh"
      * 
+     * @param {any} type The type in the reply of the server to the INIT message of this PUT. The server
+     *                   reads the bitsets against this type, which can be smaller than the type of the PV.
+     * 
+     * @param {any[]} values one value for each requested field, in the same order
      */
-
-
-
     static encodePvRequestDataWithValue = (pvRequest: string, type: any, values: any[], endian: ENDIAN) => {
-
-        const { bitSets, reducedType, pvRequestData } = this.decodePvRequestDataWithValue(pvRequest, type, values, endian);
-        const bitSetsBuffer = encodeBitSets(bitSets, endian);
-        const pvRequestBuffer = encodeData(reducedType, pvRequestData, endian);
-        console.log("----- encodePvRequestDataWithValue ----, fulltype, pvReqeust data, and redecuded");
-        console.dir(type, { depth: null })
-        console.dir(pvRequestData, { depth: null })
-        console.dir(reducedType, { depth: null })
-        return Buffer.concat([bitSetsBuffer, pvRequestBuffer]);
-    }
-
-
-    static decodePvRequestDataWithValue = (pvRequest: string, type: any, values: any[], endian: ENDIAN) => {
-
-        this.bitsetIndex = 0;
-        this.bitsetResult = [];
-        this.valuesIndex = 0;
-        this.dataKeyTmp = [];
-        this.fullTypeBitSets = [];
-        this.typeFieldNamesTmp = [];
-
-        // should not contain record
-        if (pvRequest.includes("[") || pvRequest.includes("]")) {
-            throw new Error("");
-        }
-
-        // number of pv requests and the number of values must be the same
-        const pvRequestStrs = this.splitPvRequestStr(pvRequest);
-        let numberOfRequest = 0;
-        for (let pvRequestStr of pvRequestStrs) {
-            const match = pvRequestStr.match(/\,/g);
-            if (match !== null) {
-                numberOfRequest = numberOfRequest + match.length + 1;
-            } else {
-                numberOfRequest = numberOfRequest + 1;
-            }
-        }
-        if (numberOfRequest !== values.length) {
-            throw new Error("");
-        }
-
-
-        const pvRequestTypeAndData = this.decodePvRequest(pvRequest, endian);
-
-        // we only need "field" data, all end points are all empty JSON object {}
-        const pvRequestType = pvRequestTypeAndData["type"]["field"];
-        const pvRequestData = pvRequestTypeAndData["value"]["field"];
-
-        this.blabla(pvRequestData, values, type);
-
-
-
-        const reducedType = reduceStructTypeWithBitSets(type, this.fullTypeBitSets, true);
-
-        if (this.bitsetResult.length !== numberOfRequest) {
-            throw new Error("");
-        }
-
-        return JSON.parse(JSON.stringify({
-            bitSets: this.bitsetResult,
-            reducedType: reducedType,
-            pvRequestData: pvRequestData,
-        }));
-    }
-
-
-    static blabla = (pvRequestData: any, values: any[], type: any) => {
-        const dataKeys = Object.keys(pvRequestData);
-        const dataValues = Object.values(pvRequestData);
-        for (let ii = 0; ii < dataKeys.length; ii++) {
-            const dataKey = dataKeys[ii];
-            const dataValue = dataValues[ii];
-
-            this.dataKeyTmp.push(dataKey);
-
-            if (typeof dataValue === "object") {
-                this.bitsetIndex++;
-
-                // if at endpoint: empty JSON object {}
-                if (Object.keys(dataValue as any).length === 0) {
-                    // add bitset
-                    this.bitsetResult.push(this.bitsetIndex);
-
-                    // assign value to the end point, replace {}
-                    const newValue = values[this.valuesIndex];
-                    if (newValue === undefined) {
-                        throw new Error("");
-                    }
-                    pvRequestData[dataKey] = newValue;
-                    this.valuesIndex++;
-
-                    // iterate over the full type, compare it with this.dataKeyTmp which contains
-                    // the path to the end point of a pv request data
-                    // then find out the bitsets in full type, and reduce the full type
-                    this.iterateOverType(type, 0)
-                } else { // if not at endpoint: continue
-
-                    this.blabla(dataValue, values, type);
-                }
-            } else {
-                throw new Error("");
-            }
-
-
-            this.dataKeyTmp.pop()
-        }
+        const { bitSets, reducedType, pvRequestData } = this.decodePvRequestDataWithValue(pvRequest, type, values);
+        return Buffer.concat([encodeBitSets(bitSets, endian), encodeData(reducedType, pvRequestData, endian)]);
     }
 
     /**
-     * Iterate over the full type
+     * Obtain the bitsets, the type and the data of a PUT request, see encodePvRequestDataWithValue()
      * 
-     * This funciton is invoked on at the tip
+     * @throws when a requested field is not in the type, or when the number of values is wrong
      */
-    private static iterateOverType = (type: any, layer: number) => {
-
-        if (layer === 0) {
-            this.fullTypeBitSetIndex = 0;
+    static decodePvRequestDataWithValue = (pvRequest: string, type: any, values: any[]) => {
+        // should not contain record
+        if (pvRequest.includes("[") || pvRequest.includes("]")) {
+            throw new Error(`PV request "${pvRequest}" of a PUT operation cannot have options`);
         }
 
-        const fieldTypes = type["fields"];
-
-        if (fieldTypes === undefined) {
-            return;
+        const fieldPaths = this.obtainFieldPaths(this.removeFieldBrackets(pvRequest.replaceAll(/\s+/g, "")));
+        this.checkOverlappedFields(fieldPaths, pvRequest);
+        if (fieldPaths.length !== values.length) {
+            throw new Error(`PV request "${pvRequest}" has ${fieldPaths.length} fields, but there are ${values.length} values`);
         }
 
-        for (const fieldName of Object.keys(fieldTypes)) {
-            this.fullTypeBitSetIndex++;
+        const bitSets = fieldPaths.map(path => this.findFieldBit(type, path));
+        const pvRequestData: Record<string, any> = {};
+        fieldPaths.forEach((path, ii) => this.assignFieldValue(pvRequestData, path, values[ii]));
 
-            this.typeFieldNamesTmp.push(fieldName);
-
-            const fieldType = fieldTypes[fieldName];
-
-            // if (fieldName === this.dataKeyTmp[layer] && layer === this.dataKeyTmp.length - 1) {
-            if (this.typeFieldNamesTmp.join(".") === this.dataKeyTmp.join(".")) {
-                this.fullTypeBitSets.push(this.fullTypeBitSetIndex);
-                this.typeFieldNamesTmp.pop();
-                return;
-            }
-
-            this.iterateOverType(fieldType, layer + 1);
-            this.typeFieldNamesTmp.pop();
-        }
-
-
+        return {
+            bitSets: bitSets,
+            reducedType: reduceStructTypeWithBitSets(type, bitSets),
+            pvRequestData: pvRequestData,
+        };
     }
 
+    /**
+     * Find the number of a field in the bitsets of a type. The fields are counted from the top, bit 0
+     * is the whole structure.
+     * 
+     * @throws when the type does not have this field. A member of a union or of a structure array does
+     *         not have its own bit, it cannot be written alone.
+     */
+    private static findFieldBit = (type: any, path: string[]): number => {
+        let bit = 0;
+        let structType = type;
+        for (const name of path) {
+            if (structType["typeIndex"] !== "0x80" || !Object.hasOwn(structType["fields"], name)) {
+                throw new Error(`Field "${path.join(".")}" is not found in the type of the PV`);
+            }
+            bit++;
+            for (const [fieldName, fieldType] of Object.entries<Record<string, any>>(structType["fields"])) {
+                if (fieldName === name) {
+                    break;
+                }
+                bit = bit + countBits(fieldType);
+            }
+            structType = structType["fields"][name];
+        }
+        return bit;
+    }
+
+    private static assignFieldValue = (data: Record<string, any>, path: string[], value: any) => {
+        let struct = data;
+        for (const name of path.slice(0, -1)) {
+            if (!Object.hasOwn(struct, name)) {
+                setField(struct, name, {});
+            }
+            struct = struct[name];
+        }
+        setField(struct, path[path.length - 1], value);
+    }
 }

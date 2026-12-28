@@ -2,137 +2,11 @@
 import { checkType, SIZE_TYPE, typeIndexEnum } from "../PvaData/PvaData_typeEncoding"
 
 import { createSizeBuffer, ENDIAN, writeUInt8 } from "../PvaData/PvaMethods"
-import { decodeSizeB as decodeSize, decodeString, decodeType, getDecodingTypeNewOffset, reduceStructTypeWithBitSets, } from "../PvaData/TypeDecoder";
+import { decodeType, getDecodingTypeNewOffset, reduceStructTypeWithBitSets, } from "../PvaData/TypeDecoder";
 
 describe("decode a type buffer", () => {
 
-    describe("decode a size", () => {
-        it("normal case", () => {
-            const buffer = Buffer.from([0x05]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            expect(size).toBe(0x05);
-        })
 
-        it("normal case -- size is a unsigned short", () => {
-            const buffer = Buffer.from([0x00, 0x05]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.unsigned_short);
-            expect(size).toBe(0x05);
-        })
-
-        it("normal case -- check offset", () => {
-            const buffer = Buffer.from([0x05, 0x05]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([0x05, 1]);
-        })
-
-        it("normal case -- check offset for unsigned short size", () => {
-            const buffer = Buffer.from([0x05, 0x05]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.unsigned_short);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([0x505, 2]);
-        })
-
-        it("normal case -- large size = 254", () => {
-            const buffer = Buffer.from([0xfe]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([254, 1]);
-        })
-
-
-        it("failed case -- large size = 255", () => {
-            const buffer = Buffer.from([0xff]);
-            const endian = ENDIAN.BIG;
-            const offset = getDecodingTypeNewOffset();
-            expect(() => { decodeSize(buffer, 0, endian, SIZE_TYPE.size) }).toThrow();
-        })
-
-        it("normal case -- large size = 255", () => {
-            const buffer = Buffer.from([0xff, 0x00, 0x00, 0x00, 0xff]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([255, 5]);
-        })
-
-        it("normal case -- large size = 0x12345678", () => {
-            const buffer = Buffer.from([0xff, 0x12, 0x34, 0x56, 0x78]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([0x12345678, 5]);
-        })
-
-        it("normal case -- large size = 0x7ffffffe, 2^31 - 2", () => {
-            const buffer = Buffer.from([0xff, 0x7f, 0xff, 0xff, 0xfe]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect([size, offset]).toEqual([0x7ffffffe, 5]);
-        })
-
-        it("failed case -- large size = 0x7fffffff, 2^31 -1", () => {
-            const buffer = Buffer.from([0xff, 0x7f, 0xff, 0xff, 0xff]);
-            const endian = ENDIAN.BIG;
-            // const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            expect(() => { decodeSize(buffer, 0, endian, SIZE_TYPE.size) }).toThrow();
-        })
-
-        it("normal case -- large size = 0x80000000, 2^31", () => {
-            const buffer = Buffer.from([0xff, 0x7f, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            console.log(size, offset)
-            expect([size, offset]).toEqual([0x80000000n, 13])
-        })
-
-
-        it("normal case -- large size = 0x1234567890, 2^31", () => {
-            const buffer = Buffer.from([0xff, 0x7f, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90]);
-            const endian = ENDIAN.BIG;
-            const size = decodeSize(buffer, 0, endian, SIZE_TYPE.size);
-            const offset = getDecodingTypeNewOffset();
-            console.log(size, offset)
-            expect([size, offset]).toEqual([0x1234567890n, 13])
-        })
-
-        it("failed case -- large size = 0x80000000, 2^31", () => {
-            const buffer = Buffer.from([0xff, 0x80, 0x00, 0x00, 0x00]);
-            const endian = ENDIAN.BIG;
-            expect(() => { decodeSize(buffer, 0, endian, SIZE_TYPE.size) }).toThrow();
-
-        })
-
-    })
-
-    describe("decode a string", () => {
-        it("normal case", () => {
-            const str = "This is PVA";
-            const bufferStr = Buffer.from(str);
-            const bufferSize = createSizeBuffer(str.length, ENDIAN.LITTLE, SIZE_TYPE.size);
-            const buffer = Buffer.concat([bufferSize, bufferStr]);
-            const result = decodeString(buffer, 0, ENDIAN.LITTLE);
-            expect(result).toBe(str);
-        })
-
-        it("normal case -- long string", () => {
-            const str = `Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots in a piece of classical Latin literature from 45 BC, making it over 2000 years old. Richard McClintock, a Latin professor at Hampden-Sydney College in Virginia, looked up one of the more obscure Latin words, consectetur, from a Lorem Ipsum passage, and going through the cites of the word in classical literature, discovered the undoubtable source. Lorem Ipsum comes from sections 1.10.32 and 1.10.33 of "de Finibus Bonorum et Malorum" (The Extremes of Good and Evil) by Cicero, written in 45 BC. This book is a treatise on the theory of ethics, very popular during the Renaissance. The first line of Lorem Ipsum, "Lorem ipsum dolor sit amet..", comes from a line in section 1.10.32.The standard chunk of Lorem Ipsum used since the 1500s is reproduced below for those interested. Sections 1.10.32 and 1.10.33 from "de Finibus Bonorum et Malorum" by Cicero are also reproduced in their exact original form, accompanied by English versions from the 1914 translation by H. Rackham.`;
-            const bufferStr = Buffer.from(str);
-            const bufferSize = createSizeBuffer(str.length, ENDIAN.LITTLE, SIZE_TYPE.size);
-            const buffer = Buffer.concat([bufferSize, bufferStr]);
-            const result = decodeString(buffer, 0, ENDIAN.LITTLE);
-            expect(result).toBe(str);
-        })
-
-    })
 
     describe("reduceStructTypeWithBitSets()", () => {
         it("reduce regular fields", () => {
@@ -148,8 +22,7 @@ describe("decode a type buffer", () => {
 
             const bitSets = [1];
             checkType(type);
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
-            console.log("redued type", reducedType)
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(
                 {
                     typeIndex: '0x80',
@@ -171,7 +44,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [0];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             console.log(reducedType)
             expect(reducedType).toEqual(
                 {
@@ -198,7 +71,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [1, 2, 3];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(
                 {
                     typeIndex: typeIndexEnum.complex_scalar_structure,
@@ -225,7 +98,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [0, 1, 3];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(
                 {
                     typeIndex: typeIndexEnum.complex_scalar_structure,
@@ -258,7 +131,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [1];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             console.log("reduced type", reducedType)
             expect(reducedType).toEqual(
                 {
@@ -297,7 +170,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [3];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             console.log("reduced type", reducedType)
             expect(reducedType).toEqual(
                 {
@@ -335,7 +208,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [1, 3, 4];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             console.log("reduced type", reducedType)
             expect(reducedType).toEqual(
                 {
@@ -375,7 +248,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [4, 5];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(
                 {
                     typeIndex: '0x80',
@@ -408,7 +281,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [3, 5];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(
                 {
                     typeIndex: typeIndexEnum.complex_scalar_structure,
@@ -447,7 +320,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [0, 1, 2, 3, 4, 5];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(type)
         })
 
@@ -470,7 +343,7 @@ describe("decode a type buffer", () => {
             }
 
             const bitSets = [1, 3, 4, 5];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             expect(reducedType).toEqual(type)
         })
 
@@ -553,7 +426,7 @@ describe("decode a type buffer", () => {
                 }
             };
             const bitSets = [12];
-            const reducedType = reduceStructTypeWithBitSets(type, bitSets, true);
+            const reducedType = reduceStructTypeWithBitSets(type, bitSets);
             console.dir(reducedType, { depth: null, maxArrayLength: null })
             expect(reducedType).toEqual(
                 {
@@ -2111,7 +1984,7 @@ describe("decode a type buffer", () => {
 
 
         it("normal case -- large size", () => {
-            const bufferArray = [0x78, 0xff, 0x12, 0x34, 0x56, 0x78];
+            const bufferArray = [0x78, 0xfe, 0x12, 0x34, 0x56, 0x78];
             const buffer = Buffer.from(bufferArray);
             const endian = ENDIAN.BIG;
             const result = decodeType(buffer, 0, endian);
@@ -2155,7 +2028,7 @@ describe("decode a type buffer", () => {
 
 
         it("normal case -- large size", () => {
-            const bufferArray = [0x70, 0xff, 0x12, 0x34, 0x56, 0x78];
+            const bufferArray = [0x70, 0xfe, 0x12, 0x34, 0x56, 0x78];
             const buffer = Buffer.from(bufferArray);
             const endian = ENDIAN.BIG;
             const result = decodeType(buffer, 0, endian);
@@ -2332,24 +2205,24 @@ describe("decode a type buffer", () => {
 
         it("normal case -- large size", () => {
             const bufferArray = [
-                0x5b, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x5a, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3f, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3e, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3d, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3c, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3b, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x3a, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x39, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x38, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x37, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x36, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x35, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x34, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x33, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x32, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x31, 0xff, 0x12, 0x34, 0x56, 0x78,
-                0x30, 0xff, 0x12, 0x34, 0x56, 0x78,
+                0x5b, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x5a, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3f, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3e, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3d, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3c, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3b, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x3a, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x39, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x38, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x37, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x36, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x35, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x34, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x33, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x32, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x31, 0xfe, 0x12, 0x34, 0x56, 0x78,
+                0x30, 0xfe, 0x12, 0x34, 0x56, 0x78,
             ];
             const buffer = Buffer.from(bufferArray);
             const endian = ENDIAN.BIG;
@@ -2744,7 +2617,7 @@ describe("decode a type buffer", () => {
         })
 
         it("normal case -- long size", () => {
-            const bufferArray = [0x18, 0xff, 0x12, 0x34, 0x56, 0x78];
+            const bufferArray = [0x18, 0xfe, 0x12, 0x34, 0x56, 0x78];
             const buffer = Buffer.from(bufferArray);
             const endian = ENDIAN.BIG;
             const result = decodeType(buffer, 0, endian);
@@ -2783,7 +2656,7 @@ describe("decode a type buffer", () => {
         })
 
         it("normal case -- long size", () => {
-            const bufferArray = [0x10, 0xff, 0x12, 0x34, 0x56, 0x78];
+            const bufferArray = [0x10, 0xfe, 0x12, 0x34, 0x56, 0x78];
             const buffer = Buffer.from(bufferArray);
             const endian = ENDIAN.BIG;
             const result = decodeType(buffer, 0, endian);

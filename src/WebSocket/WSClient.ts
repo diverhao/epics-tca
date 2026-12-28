@@ -3,7 +3,6 @@ import { Context } from "../Context/Context";
 import { ChannelMonitor } from "../Channel/ChannelMonitor";
 import { Channel_DBR_TYPES } from "../Channel/Channel";
 import { ChannelMonitor_MASKS } from "../Channel/Channel";
-import { Environment } from "../Global/Environment";
 import { GlobalMethods } from "../Global/GlobalMethods";
 import { WSServer, type_channelData } from "./WSServer";
 
@@ -71,8 +70,9 @@ export class WSClient {
         }
     };
 
-    public getEnv = (envName: string = ""): string | number | string[] | number[] | Record<string, string | number | string[] | number[]> | undefined => {
-        return Environment.getInstance().getEnv(envName);
+    public getEnv = (envName: string = "") => {
+        const env = this.context.getEnvInstance().getEnv();
+        return envName === "" ? env : Object.entries(env).find(([name]) => name === envName)?.[1];
     };
 
     // ------------ help ----------------
@@ -140,10 +140,11 @@ export class WSClient {
         if (channel === undefined) {
             return;
         }
-        for (let subscribeIdStr in channel.monitors) {
-            this.handle_CLOSE_MONITOR(["CLOSE_MONITOR", subscribeIdStr]);
+        // closing a monitor takes it out of this list
+        for (const monitor of [...channel.getMonitors()]) {
+            this.handle_CLOSE_MONITOR(["CLOSE_MONITOR", `${monitor.getSubscriptionId()}`]);
         }
-        if (Object.keys(channel.monitors).length === 0) {
+        if (channel.getMonitors().length === 0) {
             console.log("Destroy hard the channel", channelName);
             channel.destroyHard();
         }
@@ -260,7 +261,7 @@ export class WSClient {
         mask?: number
     ): Promise<void> => {
         const channel = await this.context.createChannel(channelName, "ca");
-        const monitor = await channel?.createMonitor(undefined, listener, false, undefined, dbrType, valueCount, mask);
+        const monitor = await channel?.createMonitor(undefined, listener, dbrType, valueCount, mask);
         if (monitor == undefined) {
             return;
         }
@@ -314,8 +315,7 @@ export class WSClient {
                     // "undefined" is allowed
                     timeout = parseInt(timeoutStr);
                     if (isNaN(timeout)) {
-                        // 1000 ms
-                        timeout = (this.getEnv("READ_WRITE_IO_DEFAULT_TIMEOUT") as number) * 1000;
+                        timeout = 1;
                     }
                     break;
                 // desired value count
@@ -358,12 +358,8 @@ export class WSClient {
         //todo: the await may never return
         const channel = await this.context.createChannel(channelName, "ca");
         // this.server.addChannelSubscriber(channelName, this);
-        if (typeof timeout === "number") {
-            // seconds to milli-seconds
-            timeout = timeout * 1000;
-        }
-        // "result" contains both meta and value, default timeout = 1000 ms
-        const result = await channel?.get(dbrType, valueCount, timeout) as any;
+        // "result" contains both meta and value, the timeout is in seconds
+        const result = await channel?.get(timeout, dbrType, valueCount) as any;
         //todo: what should we return if there is an error?
         if (channel === undefined) {
             return undefined;

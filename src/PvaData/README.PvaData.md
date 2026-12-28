@@ -357,6 +357,15 @@ If we choose the 2nd field, `pulse_flattop`, the data should be
 }
 ```
 
+If no field is selected, for example in the PV of an image before its first frame, the data is
+
+```typescript
+{
+    index: -1,
+    value: undefined,
+}
+```
+
 [5]: complex_scalar_varianUnion data
 
 In variant union, the type and data are all defined in the data.
@@ -379,7 +388,7 @@ In variant union, the type and data are all defined in the data.
 			pulse_flattop: { typeIndex: "0x22" },
 		},
 	},
-    data: {
+    value: {
         index: 2,
         value: 882,
     }
@@ -422,6 +431,8 @@ This type can have optional `elementId` and `elementTag` fields, they represents
     }
 ]
 ```
+
+A null element is an empty object `{}`.
 
 [8]: complex_variableSizeArray_union type
 
@@ -466,9 +477,23 @@ This type can have optional `elementId` and `elementTag` fields, they represents
 ]
 ```
 
+A null element, or an element without a selected field, is an empty object `{}`.
+
 [10]: complex_variableSizeArray_variantUnion data
 
-It is still unclear how to define it properly.
+Each element looks like the data of a complex_scalar_variantUnion, see footnote [5]. A null element is an empty object `{}`.
+
+```typescript
+[
+    {
+        type: { typeIndex: "0x22" },
+        value: 7,
+    },
+    {},
+]
+```
+
+This type can only be decoded, it is not possible to write it (except for an empty array).
 
 
 
@@ -512,11 +537,11 @@ const buffer = encodeType({ typeIndex: "0x0" }, ENDIAN.BIG);
 ```typescript
 // <Buffer 32 14>
 const buffer = encodeType({typeIndex: "0x32", size: 20}, ENDIAN.BIG);
-// <Buffer 32 ff 00 00 08 ac>
+// <Buffer 32 fe 00 00 08 ac>
 const buffer = encodeType({typeIndex: "0x32", size: 2220}, ENDIAN.BIG);
-// <Buffer 32 ff ac 08 00 00>
+// <Buffer 32 fe ac 08 00 00>
 const buffer = encodeType({typeIndex: "0x32", size: 2220}, ENDIAN.LITTLE);
-// <Buffer fd 00 07 32 ff 00 00 08 ac>
+// <Buffer fd 00 07 32 fe 00 00 08 ac>
 const buffer = encodeType({typeIndex: "0x32", size: 2220, id: 7}, ENDIAN.BIG);
 ```
 

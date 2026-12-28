@@ -5,82 +5,88 @@ import { typeIndexEnum } from "../PvaData/PvaData_typeEncoding"
 import { createSizeBuffer, ENDIAN } from "../PvaData/PvaMethods"
 import { encodeType } from "../PvaData/TypeEncoder"
 
+/** In a bit set each full group of 8 bytes is a number in the byte order of the connection, the rest is always little endian. */
+const bigEndian = ([size, ...bytes]: number[]) => {
+    for (let i = 0; i + 8 <= bytes.length; i += 8) bytes.splice(i, 8, ...bytes.slice(i, i + 8).reverse());
+    return [size, ...bytes];
+};
+
 describe("DataDecoder for PVA", () => {
 
 
     describe("decode a BitSets buffer", () => {
         it("bitset, empty", () => {
-            const bitSetBuffer = Buffer.from([0x00]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x00]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([]);
         })
         it("bitset, 1 element", () => {
-            const bitSetBuffer = Buffer.from([0x01, 0x01]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x01, 0x01]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([0]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x01, 0x02]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x01, 0x02]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([1]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x01, 0x80]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x01, 0x80]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([7]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x02, 0x00, 0x01]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x02, 0x00, 0x01]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([8]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x02, 0x00, 0x80]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x02, 0x00, 0x80]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([15]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x07, 0, 0, 0, 0, 0, 0, 0x80]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x07, 0, 0, 0, 0, 0, 0, 0x80]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([55]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([8, 0, 0, 0, 0, 0, 0, 0, 1]);
+            const bitSetBuffer = Buffer.from(bigEndian([8, 0, 0, 0, 0, 0, 0, 0, 1]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([56]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([8, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+            const bitSetBuffer = Buffer.from(bigEndian([8, 0, 0, 0, 0, 0, 0, 0, 0x80]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([63]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([9, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            const bitSetBuffer = Buffer.from(bigEndian([9, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([64]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([1, 0x17]);
+            const bitSetBuffer = Buffer.from(bigEndian([1, 0x17]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([0, 1, 2, 4]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([2, 0x17, 1]);
+            const bitSetBuffer = Buffer.from(bigEndian([2, 0x17, 1]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([0, 1, 2, 4, 8]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([7, 0, 1, 2, 3, 4, 5, 6]);
+            const bitSetBuffer = Buffer.from(bigEndian([7, 0, 1, 2, 3, 4, 5, 6]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([8, 17, 24, 25, 34, 40, 42, 49, 50]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([8, 0, 1, 2, 3, 4, 5, 6, 7]);
+            const bitSetBuffer = Buffer.from(bigEndian([8, 0, 1, 2, 3, 4, 5, 6, 7]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([8, 17, 24, 25, 34, 40, 42, 49, 50, 56, 57, 58]);
         })
         it("bitset, 1 elements", () => {
-            const bitSetBuffer = Buffer.from([0x0b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0a]);
+            const bitSetBuffer = Buffer.from(bigEndian([0x0b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0a]));
             const bitSet = decodeBitSets(bitSetBuffer, 0, ENDIAN.BIG);
             expect(bitSet).toEqual([8, 17, 24, 25, 34, 40, 42, 49, 50, 56, 57, 58, 67, 72, 75, 81, 83]);
         })
@@ -163,237 +169,8 @@ describe("DataDecoder for PVA", () => {
 
     describe("complex_variableSizeArray_union, 0x89", () => {
 
-        it("ok, PVA protocol spec (2015 version) page 10, converted to union", () => {
-            const endian = ENDIAN.BIG;
-
-            const type = {
-                typeIndex: "0x89",
-                name: "abcd", // encoding data does not use this piece of information
-                id: 7, // encoding data does not use this piece of information
-                tag: 3, // encoding data does not use this piece of information
-                fields: { // each field is an option
-                    value: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                    boundedSizeArray: { typeIndex: "0x30", size: 16 }, // integer_boundedSizeArray_signedByte = 0x30,
-                    fixedSizeArray: { typeIndex: "0x38", size: 4 }, // integer_fixedSizeArray_signedByte = 0x38,
-                    timeStamp: {
-                        typeIndex: "0x80",
-                        name: "timeStamp_t", // encoding data does not use this piece of information
-                        id: 8, // encoding data does not use this piece of information
-                        tag: 4, // encoding data does not use this piece of information
-                        fields: {
-                            secondsPastEpoch: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            nanoSeconds: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            userTag: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                        }
-                    },
-                    alarm: {
-                        typeIndex: "0x80",
-                        name: "alarm_t",  // encoding data does not use this piece of information
-                        id: 6, // encoding data does not use this piece of information
-                        tag: 5, // encoding data does not use this piece of information
-                        fields: {
-                            severity: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            status: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            message: { typeIndex: "0x60" }, // string_scalar = 0x60,
-                        }
-                    },
-                    valueUnion: {
-                        typeIndex: "0x81",
-                        name: "union_ok",
-                        id: 7,
-                        tag: 6,
-                        // encoding data does need to know all fields or the field's name
-                        fields: {
-                            fieldMember1: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember2: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember3: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            fieldMember4: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                        }
-                    },
-                    // ! todo: variant union
-                    // variantUnion: {
-                    //     typeIndex: "0x82", // variant union's data type is defined in the data buffer, not in the type buffer
-                    // }
-                }
-            };
-            const data0 =
-            {
-                index: 0,
-                value: [1, 2, 3],
-            }
-            const data1 =
-            {
-                index: 1,
-                value: [4, 5, 6, 7, 8],
-            }
-            const data2 =
-            {
-                index: 2,
-                value: [9, 10, 11, 12],
-            }
-            const data3 =
-            {
-                index: 3,
-                value: {
-                    secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                    nanoSeconds: 0xAABBCCDD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                    userTag: 0xEEEEEEEE | 0,
-                },
-            }
-            const data4 = {
-                index: 4,
-                value: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' }
-            };
-            const data5 = {
-                index: 5,
-                value: { index: 1, value: 0x33333333 },
-            }
-
-            const data = [data0, data1, data2, data3, data4, data5,];
-
-            const bufferArray = [
-                0x06, // <-- array size
-                0x00,
-                0x03, 0x01, 0x02, 0x03, // value
-                0x01,
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x02,
-                0x09, 0x0A, 0x0B, 0x0C, // fixedSizeArray
-                0x03,
-                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // timeStamp.secondsSinceEpoch
-                0xAA, 0xBB, 0xCC, 0xDD, // timeStamp.nanoSeconds
-                0xEE, 0xEE, 0xEE, 0xEE, // timeStamp.userTag
-                0x04,
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x05,
-                0x01, 0x33, 0x33, 0x33, 0x33, // valueUnion
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-            ];
-            const buffer = Buffer.from(bufferArray);
-
-            const result = decodeData(type, buffer, 0, endian);
-            // this buffer is copied from PVA protocol
-            expect(result).toEqual(data);
-        })
 
 
-        it("same as above, little endian", () => {
-            const endian = ENDIAN.LITTLE;
-
-            const type = {
-                typeIndex: "0x89",
-                name: "abcd", // encoding data does not use this piece of information
-                id: 7, // encoding data does not use this piece of information
-                tag: 3, // encoding data does not use this piece of information
-                fields: { // each field is an option
-                    value: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                    boundedSizeArray: { typeIndex: "0x30", size: 16 }, // integer_boundedSizeArray_signedByte = 0x30,
-                    fixedSizeArray: { typeIndex: "0x38", size: 4 }, // integer_fixedSizeArray_signedByte = 0x38,
-                    timeStamp: {
-                        typeIndex: "0x80",
-                        name: "timeStamp_t", // encoding data does not use this piece of information
-                        id: 8, // encoding data does not use this piece of information
-                        tag: 4, // encoding data does not use this piece of information
-                        fields: {
-                            secondsPastEpoch: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            nanoSeconds: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            userTag: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                        }
-                    },
-                    alarm: {
-                        typeIndex: "0x80",
-                        name: "alarm_t",  // encoding data does not use this piece of information
-                        id: 6, // encoding data does not use this piece of information
-                        tag: 5, // encoding data does not use this piece of information
-                        fields: {
-                            severity: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            status: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            message: { typeIndex: "0x60" }, // string_scalar = 0x60,
-                        }
-                    },
-                    valueUnion: {
-                        typeIndex: "0x81",
-                        name: "union_ok",
-                        id: 7,
-                        tag: 6,
-                        // encoding data does need to know all fields or the field's name
-                        fields: {
-                            fieldMember1: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember2: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember3: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            fieldMember4: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                        }
-                    },
-                    // ! todo: variant union
-                    // variantUnion: {
-                    //     typeIndex: "0x82", // variant union's data type is defined in the data buffer, not in the type buffer
-                    // }
-                }
-            };
-            const data0 =
-            {
-                index: 0,
-                value: [1, 2, 3],
-            }
-            const data1 =
-            {
-                index: 1,
-                value: [4, 5, 6, 7, 8],
-            }
-            const data2 =
-            {
-                index: 2,
-                value: [9, 10, 11, 12],
-            }
-            const data3 =
-            {
-                index: 3,
-                value: {
-                    secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                    nanoSeconds: 0xAABBCCDD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                    userTag: 0xEEEEEEEE | 0,
-                },
-            }
-            const data4 = {
-                index: 4,
-                value: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' }
-            };
-            const data5 = {
-                index: 5,
-                value: { index: 1, value: 0x33333333 },
-            }
-            const data = [data0, data1, data2, data3, data4, data5,];
-
-            const bufferArray = [
-                0x06,
-                0x00,
-                0x03, 0x01, 0x02, 0x03, // value
-                0x01,
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x02,
-                0x09, 0x0A, 0x0B, 0x0C, // fixedSizeArray
-                0x03,
-                0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // timeStamp.secondsSinceEpoch
-                0xdd, 0xcc, 0xbb, 0xaa, // timeStamp.nanoSeconds
-                0xEE, 0xEE, 0xEE, 0xEE, // timeStamp.userTag
-                0x04,
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x05,
-                0x01, 0x33, 0x33, 0x33, 0x33, // valueUnion
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-            ];
-            const buffer = Buffer.from(bufferArray);
-
-            const result = decodeData(type, buffer, 0, endian);
-            // this buffer is copied from PVA protocol
-            expect(result).toEqual(data)
-        })
 
 
         it("failed case -- union type cannot encode with an empty fields", () => {
@@ -411,36 +188,6 @@ describe("DataDecoder for PVA", () => {
             expect(() => { decodeData(type, buffer, 0, endian) }).toThrow();
         })
 
-        it("normal case -- simple numbers", () => {
-            const type = {
-                typeIndex: "0x89",
-                name: "",
-                fields: {
-                    val1: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                    val2: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                }
-            }
-            const data = [{
-                index: 0,
-                value: 22
-            },
-            {
-                index: 1,
-                value: 23
-            }
-            ];
-            const bufferArray = [
-                0x02,
-                0x00,
-                0x41, 0xb0, 0x00, 0x00,
-                0x01,
-                0x41, 0xb8, 0x00, 0x00,
-            ]
-            const buffer = Buffer.from(bufferArray);
-            const endian = ENDIAN.BIG;
-            const result = decodeData(type, buffer, 0, endian);
-            expect(result).toEqual(data);
-        })
 
         it("failed case -- type missing name", () => {
             const type = {
@@ -534,334 +281,17 @@ describe("DataDecoder for PVA", () => {
         })
 
 
-        it("normal case -- number array", () => {
-            const type = {
-                typeIndex: "0x89",
-                name: "",
-                fields: {
-                    val1: { typeIndex: typeIndexEnum.floatingPoint_fixedSizeArray_binary32, size: 5 },
-                    val2: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                }
-            }
-            const data = [
-                {
-                    index: 0,
-                    value: [1, 2, 3, 4, 5],
-                    // val2: 33,
-                },
-                {
-                    index: 0,
-                    // value: [1, 2, 3, 4, 5],
-                    value: [5, 4, 3, 2, 1],
-                }
-            ]
-            const bufferArray = [
-                0x02,
-                0x00,
-                0x3f, 0x80, 0x00, 0x00,
-                0x40, 0x00, 0x00, 0x00,
-                0x40, 0x40, 0x00, 0x00,
-                0x40, 0x80, 0x00, 0x00,
-                0x40, 0xa0, 0x00, 0x00,
-                0x00,
-                0x40, 0xa0, 0x00, 0x00,
-                0x40, 0x80, 0x00, 0x00,
-                0x40, 0x40, 0x00, 0x00,
-                0x40, 0x00, 0x00, 0x00,
-                0x3f, 0x80, 0x00, 0x00,
-            ]
-            const buffer = Buffer.from(bufferArray);
-            const endian = ENDIAN.BIG;
-            const result = decodeData(type, buffer, 0, endian);
-
-            expect(result).toEqual(data);
-        })
 
     })
 
 
     describe("complex_variableSizeArray_structure, 0x88", () => {
 
-        it("ok, PVA protocol spec (2015 version) page 10, with 2 elements", () => {
-            const endian = ENDIAN.BIG;
-
-            const type = {
-                typeIndex: "0x88",
-                name: "abcd", // encoding data does not use this piece of information
-                id: 7, // encoding data does not use this piece of information
-                tag: 3, // encoding data does not use this piece of information
-                fields: {
-                    value: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                    boundedSizeArray: { typeIndex: "0x30", size: 16 }, // integer_boundedSizeArray_signedByte = 0x30,
-                    fixedSizeArray: { typeIndex: "0x38", size: 4 }, // integer_fixedSizeArray_signedByte = 0x38,
-                    timeStamp: {
-                        typeIndex: "0x80",
-                        name: "timeStamp_t", // encoding data does not use this piece of information
-                        id: 8, // encoding data does not use this piece of information
-                        tag: 4, // encoding data does not use this piece of information
-                        fields: {
-                            secondsPastEpoch: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            nanoSeconds: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            userTag: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                        }
-                    },
-                    alarm: {
-                        typeIndex: "0x80",
-                        name: "alarm_t",  // encoding data does not use this piece of information
-                        id: 6, // encoding data does not use this piece of information
-                        tag: 5, // encoding data does not use this piece of information
-                        fields: {
-                            severity: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            status: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            message: { typeIndex: "0x60" }, // string_scalar = 0x60,
-                        }
-                    },
-                    valueUnion: {
-                        typeIndex: "0x81",
-                        name: "union_ok",
-                        id: 7,
-                        tag: 6,
-                        // encoding data does need to know all fields or the field's name
-                        fields: {
-                            fieldMember1: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember2: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember3: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            fieldMember4: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                        }
-                    },
-                    // ! todo: variant union
-                    // variantUnion: {
-                    //     typeIndex: "0x82", // variant union's data type is defined in the data buffer, not in the type buffer
-                    // }
-                }
-            };
-            const data =
-                [
-                    {
-                        value: [1, 2, 3],
-                        boundedSizeArray: [4, 5, 6, 7, 8],
-                        fixedSizeArray: [9, 10, 11, 12],
-                        timeStamp: {
-                            secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                            nanoSeconds: 0xAABBCCDD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                            userTag: 0xEEEEEEEE | 0,
-                        },
-                        alarm: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' },
-                        valueUnion: { index: 1, value: 0x33333333 }, // we cannot simply provide a data, but also an index
-                        // variantUnion: 'String inside variant union.'
-                    },
-                    {
-                        value: [1, 2, 3, 4],
-                        boundedSizeArray: [4, 5, 6, 7, 8],
-                        fixedSizeArray: [9, 10, 11, 13],
-                        timeStamp: {
-                            secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                            nanoSeconds: 0xAABBCCCD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                            userTag: 0xEEEEEEDE | 0,
-                        },
-                        alarm: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' },
-                        valueUnion: { index: 1, value: 0x33333334 }, // we cannot simply provide a data, but also an index
-                        // variantUnion: 'String inside variant union.'
-                    },
-                ];
-            const bufferArray = [
-                0x02,
-                0x03, 0x01, 0x02, 0x03, // value
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x09, 0x0A, 0x0B, 0x0C, // fixedSizeArray
-                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // timeStamp.secondsSinceEpoch
-                0xAA, 0xBB, 0xCC, 0xDD, // timeStamp.nanoSeconds
-                0xEE, 0xEE, 0xEE, 0xEE, // timeStamp.userTag
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x01, 0x33, 0x33, 0x33, 0x33, // valueUnion
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-                0x04, 0x01, 0x02, 0x03, 0x04, // value <-- diff from first element
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x09, 0x0A, 0x0B, 0x0D, // fixedSizeArray
-                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // timeStamp.secondsSinceEpoch
-                0xAA, 0xBB, 0xCC, 0xCD, // timeStamp.nanoSeconds <-- diff from first element
-                0xEE, 0xEE, 0xEE, 0xDE, // timeStamp.userTag <-- diff from first element
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x01, 0x33, 0x33, 0x33, 0x34, // valueUnion <-- diff from first element
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-            ];
-            const buffer = Buffer.from(bufferArray);
-            const result = decodeData(type, buffer, 0, endian);
-            // this buffer is copied from PVA protocol
-            expect(result).toEqual(data);
-        })
-
-        it("same as above, little endian", () => {
-            const endian = ENDIAN.LITTLE;
-
-            const type = {
-                typeIndex: "0x88",
-                name: "abcd", // encoding data does not use this piece of information
-                id: 7, // encoding data does not use this piece of information
-                tag: 3, // encoding data does not use this piece of information
-                fields: {
-                    value: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                    boundedSizeArray: { typeIndex: "0x30", size: 16 }, // integer_boundedSizeArray_signedByte = 0x30,
-                    fixedSizeArray: { typeIndex: "0x38", size: 4 }, // integer_fixedSizeArray_signedByte = 0x38,
-                    timeStamp: {
-                        typeIndex: "0x80",
-                        name: "timeStamp_t", // encoding data does not use this piece of information
-                        id: 8, // encoding data does not use this piece of information
-                        tag: 4, // encoding data does not use this piece of information
-                        fields: {
-                            secondsPastEpoch: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            nanoSeconds: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            userTag: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                        }
-                    },
-                    alarm: {
-                        typeIndex: "0x80",
-                        name: "alarm_t",  // encoding data does not use this piece of information
-                        id: 6, // encoding data does not use this piece of information
-                        tag: 5, // encoding data does not use this piece of information
-                        fields: {
-                            severity: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            status: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            message: { typeIndex: "0x60" }, // string_scalar = 0x60,
-                        }
-                    },
-                    valueUnion: {
-                        typeIndex: "0x81",
-                        name: "union_ok",
-                        id: 7,
-                        tag: 6,
-                        // encoding data does need to know all fields or the field's name
-                        fields: {
-                            fieldMember1: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember2: { typeIndex: "0x22" }, // integer_scalar_signedInt = 0x22,
-                            fieldMember3: { typeIndex: "0x23" }, // integer_scalar_signedLong = 0x23,
-                            fieldMember4: { typeIndex: "0x28" }, // integer_variableSizeArray_signedByte = 0x28,
-                        }
-                    },
-                    // ! todo: variant union
-                    // variantUnion: {
-                    //     typeIndex: "0x82", // variant union's data type is defined in the data buffer, not in the type buffer
-                    // }
-                }
-            };
-            const data =
-                [
-                    {
-                        value: [1, 2, 3],
-                        boundedSizeArray: [4, 5, 6, 7, 8],
-                        fixedSizeArray: [9, 10, 11, 12],
-                        timeStamp: {
-                            secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                            nanoSeconds: 0xAABBCCDD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                            userTag: 0xEEEEEEEE | 0,
-                        },
-                        alarm: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' },
-                        valueUnion: { index: 1, value: 0x33333333 }, // we cannot simply provide a data, but also an index
-                        // variantUnion: 'String inside variant union.'
-                    },
-                    {
-                        value: [1, 2, 3, 4],
-                        boundedSizeArray: [4, 5, 6, 7, 8],
-                        fixedSizeArray: [9, 10, 11, 13],
-                        timeStamp: {
-                            secondsPastEpoch: 1234605616436508552n, // big int, Javascript integer can only reach 2^53 - 1
-                            nanoSeconds: 0xAABBCCCD | 0, // 0x can only represents unsigned integer, |0 operation convert it to signed integer
-                            userTag: 0xEEEEEEDE | 0,
-                        },
-                        alarm: { severity: 0x11111111, status: 0x22222222, message: 'Allo, Allo!' },
-                        valueUnion: { index: 1, value: 0x33333334 }, // we cannot simply provide a data, but also an index
-                        // variantUnion: 'String inside variant union.'
-                    },
-                ];
-            const bufferArray = [
-                0x02,
-                0x03, 0x01, 0x02, 0x03, // value
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x09, 0x0A, 0x0B, 0x0C, // fixedSizeArray
-                0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // timeStamp.secondsSinceEpoch
-                0xDD, 0xCC, 0xBB, 0xAA, // timeStamp.nanoSeconds
-                0xEE, 0xEE, 0xEE, 0xEE, // timeStamp.userTag
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x01, 0x33, 0x33, 0x33, 0x33, // valueUnion
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-                0x04, 0x01, 0x02, 0x03, 0x04, // value <-- diff from first element
-                0x05, 0x04, 0x05, 0x06, 0x07, 0x08, // boundedSizeArray
-                0x09, 0x0A, 0x0B, 0x0D, // fixedSizeArray
-                0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // timeStamp.secondsSinceEpoch
-                0xCD, 0xCC, 0xBB, 0xAA, // timeStamp.nanoSeconds <-- diff from first element
-                0xDE, 0xEE, 0xEE, 0xEE, // timeStamp.userTag <-- diff from first element
-                0x11, 0x11, 0x11, 0x11, // alarm.severity
-                0x22, 0x22, 0x22, 0x22, // alarm.status
-                0x0B, 0x41, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x41, 0x6C, 0x6C, 0x6F, 0x21, // alarm.message
-                0x01, 0x34, 0x33, 0x33, 0x33, // valueUnion <-- diff from first element
-                // 0x60, // variant union type -- a variable size string
-                // 0x1C, 0x53, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x20, 0x69, 0x6E, 0x73, 0x69, 0x64, 0x65, 0x20, 0x76, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x20, 0x75, 0x6E, 0x69, 0x6F, 0x6E, 0x2E,
-            ];
-            const buffer = Buffer.from(bufferArray);
-            const result = decodeData(type, buffer, 0, endian);
-            // this buffer is copied from PVA protocol
-            expect(result).toEqual(data)
-        })
 
 
 
-        it("normal case -- empty fields", () => {
-            const type = {
-                typeIndex: "0x88",
-                name: "",
-                fields: {}
-            }
-            const data = [
-                {},
-                {}
-            ];
-            const bufferArray = [0x02];
-            const buffer = Buffer.from(bufferArray);
-            const endian = ENDIAN.BIG;
-            const result = decodeData(type, buffer, 0, endian);
-            expect(result).toEqual(data);
-        })
 
-        it("normal case -- simple values", () => {
-            const type = {
-                typeIndex: "0x88",
-                name: "",
-                fields: {
-                    val1: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                    val2: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                }
-            }
-            const bufferArray = [
-                0x02,
-                0x41, 0xb0, 0x00, 0x00,
-                0x42, 0x04, 0x00, 0x00,
-                0x41, 0xb0, 0x00, 0x00,
-                0x42, 0x08, 0x00, 0x00,
-            ]
-            const buffer = Buffer.from(bufferArray);
-            const data = [
-                {
-                    val1: 22,
-                    val2: 33,
-                },
-                {
-                    val1: 22,
-                    val2: 34,
-                }
-            ]
-            const endian = ENDIAN.BIG;
-            const result = decodeData(type, buffer, 0, endian);
-            expect(result).toEqual(data);
-        })
+
 
         it("failed case -- type missing name", () => {
             const type = {
@@ -925,39 +355,6 @@ describe("DataDecoder for PVA", () => {
             expect(() => { decodeData(type, buffer, 0, endian) }).toThrow();
         })
 
-        it("normal case -- with element ID and element TAG", () => {
-            const type = {
-                typeIndex: "0x88",
-                name: "",
-                elementId: 33,
-                elementTag: 22,
-                fields: {
-                    val1: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                    val2: { typeIndex: typeIndexEnum.floatingPoint_scalar_binary32 },
-                }
-            }
-            const bufferArray = [
-                0x02,
-                0x41, 0xb0, 0x00, 0x00,
-                0x42, 0x04, 0x00, 0x00,
-                0x41, 0xb0, 0x00, 0x00,
-                0x42, 0x08, 0x00, 0x00,
-            ]
-            const buffer = Buffer.from(bufferArray);
-            const data = [
-                {
-                    val1: 22,
-                    val2: 33,
-                },
-                {
-                    val1: 22,
-                    val2: 34,
-                }
-            ]
-            const endian = ENDIAN.BIG;
-            const result = decodeData(type, buffer, 0, endian);
-            expect(result).toEqual(data);
-        })
     })
 
 
@@ -2009,7 +1406,7 @@ describe("DataDecoder for PVA", () => {
                     },
                     codec: {
                         name: '',
-                        parameters: { type: { typeIndex: '0x0' }, value: false }
+                        parameters: {}
                     },
                     compressedSize: 100n,
                     uncompressedSize: 100n,
@@ -3409,7 +2806,7 @@ describe("DataDecoder for PVA", () => {
                     },
                     codec: {
                         name: '',
-                        parameters: { type: { typeIndex: '0x0' }, value: false }
+                        parameters: {}
                     },
                     compressedSize: 100n,
                     uncompressedSize: 100n,

@@ -5,6 +5,50 @@ export enum SIZE_TYPE {
 }
 
 
+// ------------------------- error messages -------------------------
+
+const describeType = (type: any) => `type ${type?.["typeIndex"]}${type?.["name"] ? ` (${type["name"]})` : ""}`;
+
+const describeData = (data: any) => {
+    if (Array.isArray(data)) {
+        return `an array of ${data.length} elements`;
+    }
+    return typeof data === "object" && data !== null ? `an object with the fields [${Object.keys(data)}]` : typeof data;
+}
+
+const dataMismatch = (data: any, type: any) => {
+    const limit = type?.["size"] === undefined ? "" : ` with size ${type["size"]}`;
+    const fields = type?.["fields"] ? ` with the fields [${Object.keys(type["fields"])}]` : "";
+    return new Error(`PVA data does not match ${describeType(type)}${limit}${fields}: got ${describeData(data)}`);
+}
+
+const invalidType = (type: any) => new Error(`Invalid PVA type description: ${describeType(type)}`);
+
+// ------------------------- element types --------------------------
+
+/**
+ * The type of one element of a structure array or a union array.
+ */
+export const obtainElementType = (arrayType: Record<string, any>, elementTypeIndex: "0x80" | "0x81") => ({
+    typeIndex: elementTypeIndex,
+    name: arrayType["name"],
+    fields: arrayType["fields"],
+    id: arrayType["elementId"],
+    tag: arrayType["elementTag"],
+    sizeType: arrayType["elementSizeType"],
+});
+
+/**
+ * The "index" of a union without a selected member. Its "value" is undefined.
+ */
+export const UNSELECTED_UNION_INDEX = -1;
+
+/**
+ * In our data an empty object {} stands for a null element of a structure, union or variant union array, and for a variant
+ * union without a value.
+ */
+export const isNullElement = (element: any) => typeof element === "object" && element !== null && Object.keys(element).length === 0;
+
 // -------------------------- type guards ---------------------------
 /**
  * Check if a data belongs to a type.
@@ -14,29 +58,27 @@ export enum SIZE_TYPE {
  * @throws when the type and data do not match.
  */
 export const checkDataAndType = (data: any, type: any) => {
-    const errMsg = "";
-
     // guards that "type" is an object
-    const typeIndex = type["typeIndex"];
+    const typeIndex = type?.["typeIndex"];
     const typeOfData = typeof data;
 
     // mandatory "typeIndex" field
     if (typeof typeIndex !== "string") {
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // optional "id" field
     if (
         typeof type["id"] !== "number" &&
         type["id"] !== undefined) {
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // optional "tag" field
     if (
         typeof type["tag"] !== "number" &&
         type["tag"] !== undefined) {
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // optional "sizeType" field
@@ -44,36 +86,20 @@ export const checkDataAndType = (data: any, type: any) => {
         type["sizeType"] !== SIZE_TYPE.size &&
         type["sizeType"] !== SIZE_TYPE.unsigned_short &&
         type["sizeType"] !== undefined) {
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // complex_variableSizeArray_variantUnion
     if (typeIndex === "0x8a") {
-        // ! I still don't know how to encode/decode a variant union array
-        return;
-    }
-
-    // complex_variableSizeArray_union_no_null
-    if (typeIndex === "0x89a") {
-        if (
-            Array.isArray(data) &&
-            (
-                typeof type["elementId"] === "number" ||
-                typeof type["elementId"] === "undefined"
-            ) &&
-            (
-                typeof type["elementTag"] === "number" ||
-                typeof type["elementTag"] === "undefined"
-            )
-        ) {
+        if (Array.isArray(data)) {
             for (const element of data) {
-                // null data is not allowed
-                checkDataAndType(element, { ...type, typeIndex: "0x81", id: type["elementId"], tag: type["elementTag"], elementId: undefined, elementTag: undefined });
+                checkDataAndType(element, { typeIndex: "0x82" });
             }
             return;
         }
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
+
     // complex_variableSizeArray_union
     if (typeIndex === "0x89") {
         if (
@@ -87,39 +113,16 @@ export const checkDataAndType = (data: any, type: any) => {
                 typeof type["elementTag"] === "undefined"
             )
         ) {
+            const elementType = obtainElementType(type, "0x81");
             for (const element of data) {
                 // null data is allowed
-                if (typeof element === "object" && Object.keys(element).length === 0) {
-                    // always ok
-                } else {
-                    checkDataAndType(element, { ...type, typeIndex: "0x81", id: type["elementId"], tag: type["elementTag"], elementId: undefined, elementTag: undefined });
+                if (!isNullElement(element)) {
+                    checkDataAndType(element, elementType);
                 }
             }
             return;
         }
-        throw new Error(errMsg);
-    }
-
-    // complex_variableSizeArray_structure
-    if (typeIndex === "0x88a") {
-        if (
-            Array.isArray(data) &&
-            (
-                typeof type["elementId"] === "number" ||
-                typeof type["elementId"] === "undefined"
-            ) &&
-            (
-                typeof type["elementTag"] === "number" ||
-                typeof type["elementTag"] === "undefined"
-            )
-        ) {
-            for (const element of data) {
-                // null data is not allowed
-                checkDataAndType(element, { ...type, typeIndex: "0x80", id: type["elementId"], tag: type["elementTag"], elementId: undefined, elementTag: undefined });
-            }
-            return;
-        }
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // complex_variableSizeArray_structure
@@ -135,26 +138,29 @@ export const checkDataAndType = (data: any, type: any) => {
                 typeof type["elementTag"] === "undefined"
             )
         ) {
+            const elementType = obtainElementType(type, "0x80");
             for (const element of data) {
                 // null data is allowed
-                if (typeof element === "object" && Object.keys(element).length === 0) {
-                    // always ok
-                } else {
-                    checkDataAndType(element, { ...type, typeIndex: "0x80", id: type["elementId"], tag: type["elementTag"], elementId: undefined, elementTag: undefined });
+                if (!isNullElement(element)) {
+                    checkDataAndType(element, elementType);
                 }
             }
             return;
         }
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // complex_scalar_variantUnion
     if (typeIndex === "0x82") {
-        if (
-            typeof data === "object" &&
-            checkDataAndType(data["value"], data["type"]) === undefined
-        ) { return; }
-        throw new Error(errMsg);
+        // null data is allowed
+        if (isNullElement(data)) {
+            return;
+        }
+        if (typeof data === "object" && data !== null) {
+            checkDataAndType(data["value"], data["type"]);
+            return;
+        }
+        throw dataMismatch(data, type);
     }
 
     // complex_scalar_union
@@ -163,20 +169,19 @@ export const checkDataAndType = (data: any, type: any) => {
             typeof type["fields"] === "object" &&
             typeof type["name"] === "string" &&
             typeof data === "object" &&
-            typeof data["index"] === "number" &&
-            data["index"] < Object.keys(type["fields"]).length
+            data !== null
         ) {
-            // only check the selected data and its type
-            const selectedData = data["value"];
-            const fieldTypes = Object.values(type["fields"]);
-            const selectedType = fieldTypes[data["index"]];
-            const selectedResult = checkDataAndType(selectedData, selectedType);
-            if (selectedResult !== undefined) {
-                throw new Error(errMsg);
+            if (data["index"] === UNSELECTED_UNION_INDEX) {
+                return;
             }
-            return;
+            // only check the selected data and its type
+            const selectedType = Object.values(type["fields"])[data["index"]];
+            if (selectedType !== undefined) {
+                checkDataAndType(data["value"], selectedType);
+                return;
+            }
         }
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // complex_scalar_structure
@@ -185,25 +190,24 @@ export const checkDataAndType = (data: any, type: any) => {
             typeof type["fields"] === "object" &&
             typeof type["name"] === "string" &&
             typeof data === "object" &&
-            Object.keys(data).length === Object.keys(type["fields"]).length &&
-            compareArrays(Object.keys(data), Object.keys(type["fields"])) === true
+            data !== null
         ) {
-            // go over all fields
-            for (let ii = 0; ii < Object.values(type["fields"]).length; ii++) {
-                const fieldType = Object.values(type["fields"])[ii];
-                const fieldData = Object.values(data)[ii];
-                const fieldResult = checkDataAndType(fieldData, fieldType);
-                if (fieldResult !== undefined) {
-                    throw new Error(errMsg);
+            // the fields of the data can be in any order
+            const fields = Object.entries(type["fields"]);
+            if (Object.keys(data).length === fields.length && fields.every(([fieldName]) => Object.hasOwn(data, fieldName))) {
+                for (const [fieldName, fieldType] of fields) {
+                    checkDataAndType(data[fieldName], fieldType);
                 }
+                return;
             }
-            return;
         }
-        throw new Error(errMsg);
+        throw dataMismatch(data, type);
     }
 
     // complex_scalar_boundedString
     if (typeIndex === "0x83") {
+        // The size is a number of bytes, the encoder checks it. A received text cannot be measured
+        // here: each byte that is not valid UTF-8 is 3 bytes long after it was decoded.
         if (
             typeOfData === "string" &&
             typeof type["size"] === "number" &&
@@ -211,7 +215,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // string_fixedSizeArray
@@ -224,7 +228,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // string_boundedSizeArray
@@ -237,7 +241,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // string_variableSizeArray
@@ -248,7 +252,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // string_scalar
@@ -258,7 +262,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // floatingPoint_fixedSizeArray_binary64
@@ -291,7 +295,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // floatingPoint_boundedSizeArray_binary64
@@ -324,7 +328,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // floatingPoint_variableSizeArray_binary64
@@ -355,7 +359,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // floatingPoint_scalar_binary64
@@ -386,7 +390,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // boolean_fixedSizeArray
@@ -399,7 +403,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // boolean_boundedSizeArray
@@ -412,7 +416,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // boolean_variableSizeArray
@@ -423,7 +427,7 @@ export const checkDataAndType = (data: any, type: any) => {
         ) {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // boolean_scalar
@@ -431,31 +435,18 @@ export const checkDataAndType = (data: any, type: any) => {
         if (typeOfData === "boolean") {
             return;
         }
-        throw new Error(errMsg)
+        throw dataMismatch(data, type);
     }
 
     // if not catched in above "if" 
-    throw new Error(errMsg);
+    throw dataMismatch(data, type);
 }
 
 /**
- * Compare 2 arrays. If all their elements are exactly the same, return true, else return false.
- * 
- * This function is only used once in checkDataAndType() for comparing field names in a struct.
- * It is not meant to compare 2 large arrays.
- * 
- */
-const compareArrays = (arr1: any[], arr2: any[]) => {
-    const sortedArr1 = [...arr1].sort();
-    const sortedArr2 = [...arr2].sort();
-    return sortedArr1.every((value, index) => value === sortedArr2[index]);
-}
-
-/**
- * Go over all or randomly selected elements in an array, check if they belong to the provided type.
- * 
- * If the array is large, this function may be time consuming. So it is limited to do at most
- * 10 elements.
+ * Check if the first 10 elements of an array belong to the provided type.
+ *
+ * An image has millions of elements. A decoded array has only elements of one type, and the encoder checks each element
+ * that it writes.
  */
 const arrayElementsSameType = (data: any[], elementType: "number" | "bigint" | "string" | "boolean") => {
     // all elements in array must be of the same type
@@ -475,23 +466,7 @@ const arrayElementsSameType = (data: any[], elementType: "number" | "bigint" | "
         }
     }
 
-    const len = data.length;
-    if (len > 10) {
-        for (let ii = 0; ii < 10; ii++) {
-            const randomIndex = Math.round(Math.random() * (len - 1));
-            const elementType = typeof data[randomIndex];
-            if (elementType !== firstElementType) {
-                return false;
-            }
-        }
-    } else {
-        for (let element of data) {
-            if (typeof element !== firstElementType) {
-                return false;
-            }
-        }
-    }
-    return true;
+    return data.slice(0, 10).every(element => typeof element === firstElementType);
 }
 
 /**
@@ -503,26 +478,25 @@ const arrayElementsSameType = (data: any[], elementType: "number" | "bigint" | "
  */
 export const checkType = (type: any) => {
     // guards that "type" is an object
-    const typeIndex = type["typeIndex"];
-    const errMsg = "";
+    const typeIndex = type?.["typeIndex"];
 
     // mandatory "typeIndex"
     if (typeof typeIndex !== "string") {
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // optional "id" field
     if (
         typeof type["id"] !== "number" &&
         type["id"] !== undefined) {
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // optional "tag" field
     if (
         typeof type["tag"] !== "number" &&
         type["tag"] !== undefined) {
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // optional "sizeType" field
@@ -530,14 +504,13 @@ export const checkType = (type: any) => {
         type["sizeType"] !== SIZE_TYPE.size &&
         type["sizeType"] !== SIZE_TYPE.unsigned_short &&
         type["sizeType"] !== undefined) {
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // for each specific type:
 
     // complex_variableSizeArray_variantUnion
     if (typeIndex === "0x8a") {
-        // ! I still don't know how to encode/decode a variant union array
         return;
     }
 
@@ -554,8 +527,11 @@ export const checkType = (type: any) => {
                 typeof type["elementTag"] === "number" ||
                 typeof type["elementTag"] === "undefined"
             )
-        ) { return; }
-        throw new Error(errMsg);
+        ) {
+            checkFieldTypes(type);
+            return;
+        }
+        throw invalidType(type);
     }
 
     // complex_variableSizeArray_structure
@@ -571,8 +547,11 @@ export const checkType = (type: any) => {
                 typeof type["elementTag"] === "number" ||
                 typeof type["elementTag"] === "undefined"
             )
-        ) { return; }
-        throw new Error(errMsg);
+        ) {
+            checkFieldTypes(type);
+            return;
+        }
+        throw invalidType(type);
     }
 
     // complex_scalar_variantUnion
@@ -586,16 +565,10 @@ export const checkType = (type: any) => {
             typeof type["name"] === "string" &&
             typeof type["fields"] === "object"
         ) {
-            // check all fields
-            for (let fieldType of Object.values(type["fields"])) {
-                const fieldResult = checkType(fieldType);
-                if (fieldResult !== undefined) {
-                    throw new Error(errMsg);
-                }
-            }
+            checkFieldTypes(type);
             return;
         }
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // complex_scalar_structure
@@ -604,16 +577,10 @@ export const checkType = (type: any) => {
             typeof type["name"] === "string" &&
             typeof type["fields"] === "object"
         ) {
-            // check all fields
-            for (let fieldType of Object.values(type["fields"])) {
-                const fieldResult = checkType(fieldType);
-                if (fieldResult !== undefined) {
-                    throw new Error(errMsg);
-                }
-            }
+            checkFieldTypes(type);
             return;
         }
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
 
@@ -722,16 +689,20 @@ export const checkType = (type: any) => {
         typeIndex === "0x18" ||
         typeIndex === "0x10"
     ) {
-        if (typeof type["size"] === "number" ||
-            typeof type["size"] === "bigint"
-        ) {
+        if (typeof type["size"] === "number") {
             return;
         }
-        throw new Error(errMsg);
+        throw invalidType(type);
     }
 
     // if not catched in above "if" 
-    throw new Error(errMsg);
+    throw invalidType(type);
+}
+
+const checkFieldTypes = (type: any) => {
+    for (const fieldType of Object.values(type["fields"])) {
+        checkType(fieldType);
+    }
 }
 
 
@@ -739,7 +710,6 @@ export const checkType = (type: any) => {
 
 export type type_typeIndex = `${typeIndexEnum}`;
 
-// manually produced by PvData_typeEncoding.obtain_PvaData_TYPES()
 export enum typeIndexEnum {
     // complex_fixedSizeArray_boundedString = "0x9b",
     // complex_fixedSizeArray_variantUnion = "0x9a",
@@ -751,9 +721,7 @@ export enum typeIndexEnum {
     // complex_boundedSizeArray_structure = "0x90",
     // complex_variableSizeArray_boundedString = "0x8b",
     complex_variableSizeArray_variantUnion = "0x8a",
-    complex_variableSizeArray_union_no_null = "0x89a",
     complex_variableSizeArray_union = "0x89",
-    complex_variableSizeArray_structure_no_null = "0x88a",
     complex_variableSizeArray_structure = "0x88",
     complex_scalar_boundedString = "0x83",
     complex_scalar_variantUnion = "0x82",
@@ -813,94 +781,3 @@ export enum typeIndexEnum {
     boolean_scalar = "0x0",
 }
 
-
-enum Bit7to5_TYPES {
-    complex = 0b100,
-    string = 0b011,
-    floatingPoint = 0b010,
-    integer = 0b001,
-    boolean = 0b000,
-}
-
-enum Bit4to3_TYPES {
-    fixedSizeArray = 0b11,
-    boundedSizeArray = 0b10,
-    variableSizeArray = 0b01,
-    scalar = 0b00,
-}
-
-enum Bit2to0_integer_TYPES {
-    unsignedLong = 0b111,
-    unsignedInt = 0b110,
-    unsignedShort = 0b101,
-    unsignedByte = 0b100,
-    signedLong = 0b011,
-    signedInt = 0b010,
-    signedShort = 0b001,
-    signedByte = 0b000,
-}
-
-enum Bit2to0_floatingPoint_TYPES {
-    binary128 = 0b100,
-    binary64 = 0b011,
-    binary32 = 0b010,
-}
-
-enum Bit2to0_complex_TYPES {
-    boundedString = 0b011,
-    variantUnion = 0b010,
-    union = 0b001,
-    structure = 0b000,
-}
-
-
-
-// it is sololy used for generating the above "typeIndexEnum"
-const convertValueToString = (encodingValue: number): string | undefined => {
-    // const encodingValue = 0x80;
-
-    let bit7to5String = undefined;
-    let bit7to5Value = -1;
-    let bit4to3String = undefined;
-    let bit4to3Value = -1;
-    let bit2to0String = undefined;
-    let bit2to0Value = -1;
-
-    bit7to5Value = (encodingValue & 0b11100000) >> 5;
-    bit7to5String = Bit7to5_TYPES[bit7to5Value];
-
-    bit4to3Value = (encodingValue & 0b00011000) >> 3;
-    bit4to3String = Bit4to3_TYPES[bit4to3Value];
-
-    bit2to0Value = (encodingValue & 0b00000111) >> 0;
-    if (bit7to5Value === Bit7to5_TYPES.complex) {
-        bit2to0String = Bit2to0_complex_TYPES[bit2to0Value];
-    } else if (bit7to5Value === Bit7to5_TYPES.floatingPoint) {
-        bit2to0String = Bit2to0_floatingPoint_TYPES[bit2to0Value];
-    } else if (bit7to5Value === Bit7to5_TYPES.integer) {
-        bit2to0String = Bit2to0_integer_TYPES[bit2to0Value];
-    } else if (bit7to5Value === Bit7to5_TYPES.boolean || bit7to5Value === Bit7to5_TYPES.string) {
-        if (bit2to0Value !== 0b000) {
-            bit2to0String = undefined;
-        } else {
-            bit2to0String = "null";
-        }
-    }
-
-    if (bit7to5String === undefined || bit4to3String === undefined || bit2to0String === undefined) {
-        return undefined;
-    }
-
-    return bit7to5String + "_" + bit4to3String + (bit2to0String === "null" ? "" : "_" + bit2to0String);
-};
-
-const obtain_PvaData_TYPES = () => {
-    console.log("export enum PvaData_TYPES {");
-    for (let ii = 255; ii >= 0; ii--) {
-        const str = convertValueToString(ii);
-        if (str !== undefined) {
-            console.log("   ", str, "=", `"0x${ii.toString(16)}",`);
-        }
-    }
-    console.log("}");
-};

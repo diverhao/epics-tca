@@ -1,5 +1,5 @@
-import { type_typeIndex, checkDataAndType, SIZE_TYPE, typeIndexEnum } from "./PvaData_typeEncoding";
-import { createSizeBuffer, encodeSize, ENDIAN, writeDouble, writeFloat, writeInt16, writeInt32, writeInt64, writeInt8, writeUInt16, writeUInt32, writeUInt64, writeUInt8 } from "./PvaMethods";
+import { type_typeIndex, checkDataAndType, isNullElement, obtainElementType, SIZE_TYPE, UNSELECTED_UNION_INDEX } from "./PvaData_typeEncoding";
+import { createElementsBuffer, createSizeBuffer, elementFormats, ENDIAN, NULL_SIZE, type_elementWriter } from "./PvaMethods";
 import { encodeType } from "./TypeEncoder";
 
 
@@ -8,37 +8,24 @@ import { encodeType } from "./TypeEncoder";
  * 
  * A BitSets buffer is composed of a "size" and a series of bytes 
  * whose "1" bit value's position is the input number array's element value.
+ * Each full group of 8 bytes is a 64-bit word in the byte order of the message, see decodeBitSets().
  * 
  * @param {number[]} bitSets The number array to be encoded
  * 
  * @param {ENDIAN} endian The endian used in the encoding
  * 
  * @returns {Buffer} a buffer that represnets this BitSets
- * 
- * @throws when there is any error during encoding
  */
 export function encodeBitSets(bitSets: number[], endian: ENDIAN) {
-
-    const type = {
-        typeIndex: typeIndexEnum.integer_variableSizeArray_unsignedByte,
-    };
-
-    const max = Math.max(...bitSets);
-
-    const numElements = Math.ceil(max / 8);
-    const result: number[] = [];
-    for (let ii = 0; ii < numElements; ii++) {
-        result.push(0);
+    const size = bitSets.length === 0 ? 0 : Math.floor(Math.max(...bitSets) / 8) + 1;
+    const mask = Buffer.alloc(size);
+    for (const bit of bitSets) {
+        mask[Math.floor(bit / 8)] |= 1 << (bit % 8);
     }
-
-    for (let ii = 0; ii < bitSets.length; ii++) {
-        const bitPosition = bitSets[ii] % 8;
-        const bytePosition = Math.floor(bitSets[ii] / 8);
-        result[bytePosition] = result[bytePosition] | (1 << bitPosition);
+    if (endian === ENDIAN.BIG) {
+        mask.subarray(0, size - size % 8).swap64();
     }
-
-    // encodeData() throws an exception when there is any error
-    return encodeData(type, result, endian);
+    return Buffer.concat([createSizeBuffer(size, endian, undefined), mask]);
 }
 
 /**
@@ -64,785 +51,254 @@ export const encodeData = (
     data: any,
     endian: ENDIAN) => {
 
-    // type guard
+    // type guard, it goes through the whole type tree
     checkDataAndType(data, type);
-
-    const typeIndex = type["typeIndex"];
-
-    const encoder = DataEncoder[typeIndex as type_typeIndex];
-    if (encoder === undefined) {
-        throw new Error(`Cannot find data decoder for type index ${typeIndex}`);
-    }
-    const result: Buffer = encoder(data, type, endian);
-    return result;
+    return encodeCheckedData(type, data, endian);
 }
 
-export const DataEncoder = {
+/**
+ * Same as encodeData(), for the parts of data that has been checked already.
+ */
+const encodeCheckedData = (
+    type: any,
+    data: any,
+    endian: ENDIAN): Buffer => {
+    const typeIndex = type["typeIndex"] as type_typeIndex;
+    const encoder = DataEncoder[typeIndex];
+    if (encoder === undefined) {
+        throw new Error(`Cannot find data encoder for type index ${typeIndex}`);
+    }
+    return encoder(data, type, endian);
+}
 
-    // ! todo: complex_variableSizeArray_variantUnion, what does it look like
-    // "0x8a": (data: { dataType: { typeIndex: type_typeIndex, id?: number, tag?: number } & Record<string, any>, dataValue: any[] }, type: { typeIndex: "0x8a", id?: number, tag?: number }, endian: ENDIAN) => {
-    "0x8a": (data: any, type: { typeIndex: "0x8a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-        // const value = data["dataValue"];
-        // const dataType = data["dataType"];
+const encodeElement = <T>(data: T, format: type_elementWriter<T>, endian: ENDIAN): Buffer => {
+    const buffer = Buffer.alloc(format.size);
+    format.write(data, buffer, 0, endian);
+    return buffer;
+}
 
-        // const sizeBuffer = createSizeBuffer(value.length, endian);
-        // const resultArray: Buffer[] = [sizeBuffer];
+/**
+ * Elements of a bounded or variable size array, their number is in front of the first element
+ */
+const encodeSizedArray = <T>(data: T[], type: { sizeType?: SIZE_TYPE }, format: type_elementWriter<T>, endian: ENDIAN): Buffer =>
+    Buffer.concat([createSizeBuffer(data.length, endian, type["sizeType"]), createElementsBuffer(data, format, endian)]);
 
-        // for (const valueElement of value) {
-        //     const elementBuffer = encodeData(valueElement, dataType, endian);
-        //     resultArray.push(elementBuffer);
-        // }
-        // return (Buffer.concat(resultArray));
-        return Buffer.alloc(1);
-    },
+/**
+ * The size of a string is its number of UTF-8 bytes, not its number of characters.
+ *
+ * @throws when an element of an array is not a string, Buffer.from() would take the numbers of an array for characters
+ */
+const encodeString = (data: string, endian: ENDIAN, sizeType: SIZE_TYPE | undefined): Buffer => {
+    if (typeof data !== "string") {
+        throw new Error(`A PVA string cannot be made of data with the type ${typeof data}`);
+    }
+    const stringBuffer = Buffer.from(data, "utf-8");
+    return Buffer.concat([createSizeBuffer(stringBuffer.length, endian, sizeType), stringBuffer]);
+}
 
-    // complex_variableSizeArray_union_no_null
-    "0x89a": (data: any, type: { typeIndex: "0x89a", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
+const encodeStrings = (data: string[], endian: ENDIAN): Buffer =>
+    Buffer.concat(data.map(str => encodeString(str, endian, undefined)));
 
-        const resultArray: Buffer[] = [];
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        resultArray.push(sizeBuffer);
+/**
+ * Elements of a structure or union array. There is a 0x00 or 0x01 in front of each element:
+ * 0x00 means this element is null, 0x01 means this element is not null.
+ */
+const encodeNullableElements = (data: any[], elementType: any, endian: ENDIAN): Buffer =>
+    Buffer.concat(data.flatMap(element => isNullElement(element) ? [Buffer.from([0x00])] : [Buffer.from([0x01]), encodeCheckedData(elementType, element, endian)]));
 
-        for (const element of data) {
-            // elemntId --> id, elementTag --> tag, elementSizeType --> sizeType, remove elementId, elementTag and elementSizeType
-            const elementBuffer = encodeData({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x81" }, element, endian);
-            resultArray.push(elementBuffer);
+type type_dataEncoder = (data: any, type: any, endian: ENDIAN) => Buffer;
+
+const DataEncoder: Partial<Record<type_typeIndex, type_dataEncoder>> = {
+
+    // complex_variableSizeArray_variantUnion
+    "0x8a": (data: any[], type: { typeIndex: "0x8a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
+        if (data.length > 0) {
+            throw new Error("Writing an array of variant unions (any[]) is not supported");
         }
-
-        return (Buffer.concat(resultArray));
+        return createSizeBuffer(0, endian, type["sizeType"]);
     },
 
     // complex_variableSizeArray_union
-    "0x89": (data: any, type: { typeIndex: "0x89", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        resultArray.push(sizeBuffer);
-
-        for (const element of data) {
-            if (typeof element === "object" && Object.keys(element).length === 0) {
-                // null element
-                resultArray.push(Buffer.from([0x00]))
-            } else {
-                // elemntId --> id, elementTag --> tag, elementSizeType --> sizeType, remove elementId, elementTag and elementSizeType
-                const elementBuffer = encodeData({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x81" }, element, endian);
-                resultArray.push(Buffer.from([0x01]))
-                resultArray.push(elementBuffer);
-            }
-        }
-
-        return (Buffer.concat(resultArray));
-    },
-
-    // complex_variableSizeArray_structure_no_null
-    "0x88a": (data: any, type: { typeIndex: "0x88a", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        const resultArray: Buffer[] = [];
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        resultArray.push(sizeBuffer);
-
-        for (const element of data) {
-            // elemntId --> id, elementTag --> tag, elementSizeType --> sizeType, remove elementId, elementTag and elementSizeType
-            const elementBuffer = encodeData({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x80" }, element, endian);
-            resultArray.push(elementBuffer);
-        }
-
-        return (Buffer.concat(resultArray));
-    },
+    "0x89": (data: any[], type: { typeIndex: "0x89", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) =>
+        Buffer.concat([createSizeBuffer(data.length, endian, type["sizeType"]), encodeNullableElements(data, obtainElementType(type, "0x81"), endian)]),
 
     // complex_variableSizeArray_structure
-    // for complex (struct/union) element, there is a 0x00 or 0x01 in front of the structure/union data
-    // 0x00 means this element is null, 0x01 means this element is not null
-    "0x88": (data: any, type: { typeIndex: "0x88", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        
-        const resultArray: Buffer[] = [];
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        resultArray.push(sizeBuffer);
-
-        for (const element of data) {
-            if (typeof element === "object" && Object.keys(element).length === 0) {
-                // null element
-                resultArray.push(Buffer.from([0x00]))
-            } else {
-                // elemntId --> id, elementTag --> tag, elementSizeType --> sizeType, remove elementId, elementTag and elementSizeType
-                const elementBuffer = encodeData({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x80" }, element, endian);
-                resultArray.push(Buffer.from([0x01]))
-                resultArray.push(elementBuffer);
-            }
-        }
-
-        return (Buffer.concat(resultArray));
-    },
+    "0x88": (data: any[], type: { typeIndex: "0x88", name: string, id?: number, tag?: number, elementId?: number, elementTag?: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) =>
+        Buffer.concat([createSizeBuffer(data.length, endian, type["sizeType"]), encodeNullableElements(data, obtainElementType(type, "0x80"), endian)]),
 
     // complex_scalar_boundedString
     "0x83": (data: string, type: { typeIndex: "0x83", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-        return encodeData({ typeIndex: "0x60", sizeType: type["sizeType"] }, data, endian);
+        const length = Buffer.byteLength(data, "utf-8");
+        if (length > type["size"]) {
+            throw new Error(`A string of ${length} bytes does not fit in a bounded string of ${type["size"]} bytes`);
+        }
+        return encodeString(data, endian, type["sizeType"]);
     },
 
     // complex_scalar_variantUnion
-    "0x82": (data: any, type: { typeIndex: "0x82", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const dataTypeBuffer = encodeType(data["type"], endian);
-
-        const dataValueBuffer = encodeData(data["type"], data["value"], endian);
-
-        return Buffer.concat([dataTypeBuffer, dataValueBuffer]);
-
-    },
+    "0x82": (data: any, type: { typeIndex: "0x82", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) =>
+        isNullElement(data) ? Buffer.from([NULL_SIZE]) :
+            Buffer.concat([encodeType(data["type"], endian), encodeCheckedData(data["type"], data["value"], endian)]),
 
     // complex_scalar_union
     "0x81": (data: any, type: { typeIndex: "0x81", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-
-        const indexBuffer = createSizeBuffer(data["index"], endian, type["sizeType"]);
-
-        const fieldTypes = Object.values(type["fields"]);
-        const selectedType = fieldTypes[data["index"]];
-        const valueBuffer = encodeData(selectedType, data["value"], endian);
-
-        return Buffer.concat([indexBuffer, valueBuffer]);
+        if (data["index"] === UNSELECTED_UNION_INDEX) {
+            return Buffer.from([NULL_SIZE]);
+        }
+        const selectedType = Object.values(type["fields"])[data["index"]];
+        return Buffer.concat([createSizeBuffer(data["index"], endian, type["sizeType"]), encodeCheckedData(selectedType, data["value"], endian)]);
     },
 
     // complex_scalar_structure
-    "0x80": (data: any, type: { typeIndex: "0x80", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-
-        const fieldTypes = type["fields"];
-        const typeFieldNames = Object.keys(fieldTypes);
-        const resultArray: Buffer[] = [];
-
-        for (let dataFieldName of typeFieldNames) {
-
-            const fieldType = fieldTypes[dataFieldName];
-            const fieldData = data[dataFieldName];
-
-            // each field's data vs type is checked here
-            // for structure/union, the field's data vs type is only check at the highest level
-            // the next level is checked here
-            const fieldBuffer = encodeData(fieldType, fieldData, endian);
-
-            resultArray.push(fieldBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x80": (data: any, type: { typeIndex: "0x80", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) =>
+        // the order of the fields is the one of the type
+        Buffer.concat(Object.entries(type["fields"]).map(([fieldName, fieldType]) => encodeCheckedData(fieldType, data[fieldName], endian))),
 
     // string_fixedSizeArray
-    "0x78": (data: string[], type: { typeIndex: "0x78", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const str = data[ii];
-
-            const strBuffer = encodeData({ typeIndex: "0x60" }, str, endian);
-
-            resultArray.push(strBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x78": (data: string[], type: { typeIndex: "0x78", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) =>
+        encodeStrings(data, endian),
 
     // string_boundedSizeArray
-    "0x70": (data: string[], type: { typeIndex: "0x70", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const str = data[ii];
-
-            const strBuffer = encodeData({ typeIndex: "0x60" }, str, endian);
-
-            resultArray.push(strBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x70": (data: string[], type: { typeIndex: "0x70", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) =>
+        Buffer.concat([createSizeBuffer(data.length, endian, type["sizeType"]), encodeStrings(data, endian)]),
 
     // string_variableSizeArray
-    "0x68": (data: string[], type: { typeIndex: "0x68", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const str = data[ii];
-
-            const strBuffer = encodeData({ typeIndex: "0x60" }, str, endian);
-
-            resultArray.push(strBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x68": (data: string[], type: { typeIndex: "0x68", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) =>
+        Buffer.concat([createSizeBuffer(data.length, endian, type["sizeType"]), encodeStrings(data, endian)]),
 
     // string_scalar
-    "0x60": (data: string, type: { typeIndex: "0x60", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const stringBuffer = Buffer.from(data, "utf-8");
-
-        const buffer = Buffer.concat([sizeBuffer, stringBuffer]);
-
-        return buffer;
-    },
+    "0x60": (data: string, type: { typeIndex: "0x60", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) =>
+        encodeString(data, endian, type["sizeType"]),
 
     // floatingPoint_fixedSizeArray_binary64
-    "0x5b": (data: number[], type: { typeIndex: "0x5b", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x43" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x5b": (data, type, endian) => createElementsBuffer(data, elementFormats.double, endian),
 
     // floatingPoint_fixedSizeArray_binary32
-    "0x5a": (data: number[], type: { typeIndex: "0x5a", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x42" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x5a": (data, type, endian) => createElementsBuffer(data, elementFormats.float, endian),
 
     // floatingPoint_boundedSizeArray_binary64
-    "0x53": (data: number[], type: { typeIndex: "0x53", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x43" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x53": (data, type, endian) => encodeSizedArray(data, type, elementFormats.double, endian),
 
     // floatingPoint_boundedSizeArray_binary32
-    "0x52": (data: number[], type: { typeIndex: "0x52", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x42" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x52": (data, type, endian) => encodeSizedArray(data, type, elementFormats.float, endian),
 
     // floatingPoint_variableSizeArray_binary64
-    "0x4b": (data: number[], type: { typeIndex: "0x4b", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x43" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x4b": (data, type, endian) => encodeSizedArray(data, type, elementFormats.double, endian),
 
     // floatingPoint_variableSizeArray_binary32
-    "0x4a": (data: number[], type: { typeIndex: "0x4a", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x42" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x4a": (data, type, endian) => encodeSizedArray(data, type, elementFormats.float, endian),
 
     // floatingPoint_scalar_binary64
-    "0x43": (data: number, type: { typeIndex: "0x43", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(8);
-        writeDouble(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x43": (data, type, endian) => encodeElement(data, elementFormats.double, endian),
 
     // floatingPoint_scalar_binary32
-    "0x42": (data: number, type: { typeIndex: "0x42", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(4);
-        writeFloat(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x42": (data, type, endian) => encodeElement(data, elementFormats.float, endian),
 
     // integer_fixedSizeArray_unsignedLong
-    "0x3f": (data: number[], type: { typeIndex: "0x3f", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x27" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3f": (data, type, endian) => createElementsBuffer(data, elementFormats.uint64, endian),
 
     // integer_fixedSizeArray_unsignedInt
-    "0x3e": (data: number[], type: { typeIndex: "0x3e", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x26" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3e": (data, type, endian) => createElementsBuffer(data, elementFormats.uint32, endian),
 
     // integer_fixedSizeArray_unsignedShort
-    "0x3d": (data: number[], type: { typeIndex: "0x3d", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x25" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3d": (data, type, endian) => createElementsBuffer(data, elementFormats.uint16, endian),
 
     // integer_fixedSizeArray_unsignedByte
-    "0x3c": (data: number[], type: { typeIndex: "0x3c", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x24" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3c": (data, type, endian) => createElementsBuffer(data, elementFormats.uint8, endian),
 
     // integer_fixedSizeArray_signedLong
-    "0x3b": (data: number[], type: { typeIndex: "0x3b", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x23" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3b": (data, type, endian) => createElementsBuffer(data, elementFormats.int64, endian),
 
     // integer_fixedSizeArray_signedInt
-    "0x3a": (data: number[], type: { typeIndex: "0x3a", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x22" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x3a": (data, type, endian) => createElementsBuffer(data, elementFormats.int32, endian),
 
     // integer_fixedSizeArray_signedShort
-    "0x39": (data: number[], type: { typeIndex: "0x39", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x21" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x39": (data, type, endian) => createElementsBuffer(data, elementFormats.int16, endian),
 
     // integer_fixedSizeArray_signedByte
-    "0x38": (data: number[], type: { typeIndex: "0x38", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x20" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x38": (data, type, endian) => createElementsBuffer(data, elementFormats.int8, endian),
 
     // integer_boundedSizeArray_unsignedLong
-    "0x37": (data: number[], type: { typeIndex: "0x37", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x27" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x37": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint64, endian),
 
     // integer_boundedSizeArray_unsignedInt
-    "0x36": (data: number[], type: { typeIndex: "0x36", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x26" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x36": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint32, endian),
 
     // integer_boundedSizeArray_unsignedShort
-    "0x35": (data: number[], type: { typeIndex: "0x35", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x25" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x35": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint16, endian),
 
     // integer_boundedSizeArray_unsignedByte
-    "0x34": (data: number[], type: { typeIndex: "0x34", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x24" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x34": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint8, endian),
 
     // integer_boundedSizeArray_signedLong
-    "0x33": (data: number[], type: { typeIndex: "0x33", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x23" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x33": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int64, endian),
 
     // integer_boundedSizeArray_signedInt
-    "0x32": (data: number[], type: { typeIndex: "0x32", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x22" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x32": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int32, endian),
 
     // integer_boundedSizeArray_signedShort
-    "0x31": (data: number[], type: { typeIndex: "0x31", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x21" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x31": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int16, endian),
 
     // integer_boundedSizeArray_signedByte
-    "0x30": (data: number[], type: { typeIndex: "0x30", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x20" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x30": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int8, endian),
 
     // integer_variableSizeArray_unsignedLong
-    "0x2f": (data: number[], type: { typeIndex: "0x2f", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x27" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2f": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint64, endian),
 
     // integer_variableSizeArray_unsignedInt
-    "0x2e": (data: number[], type: { typeIndex: "0x2e", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x26" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2e": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint32, endian),
 
     // integer_variableSizeArray_unsignedShort
-    "0x2d": (data: number[], type: { typeIndex: "0x2d", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x25" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2d": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint16, endian),
 
     // integer_variableSizeArray_unsignedByte
-    "0x2c": (data: number[], type: { typeIndex: "0x2c", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x24" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2c": (data, type, endian) => encodeSizedArray(data, type, elementFormats.uint8, endian),
 
     // integer_variableSizeArray_signedLong
-    "0x2b": (data: number[], type: { typeIndex: "0x2b", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x23" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2b": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int64, endian),
 
     // integer_variableSizeArray_signedInt
-    "0x2a": (data: number[], type: { typeIndex: "0x2a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x22" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x2a": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int32, endian),
 
     // integer_variableSizeArray_signedShort
-    "0x29": (data: number[], type: { typeIndex: "0x29", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x21" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x29": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int16, endian),
 
     // integer_variableSizeArray_signedByte
-    "0x28": (data: number[], type: { typeIndex: "0x28", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const num = data[ii];
-            const numBuffer = encodeData({ typeIndex: "0x20" }, num, endian);
-            resultArray.push(numBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x28": (data, type, endian) => encodeSizedArray(data, type, elementFormats.int8, endian),
 
     // integer_scalar_unsignedLong
-    "0x27": (data: number, type: { typeIndex: "0x27", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(8);
-        writeUInt64(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x27": (data, type, endian) => encodeElement(data, elementFormats.uint64, endian),
 
     // integer_scalar_unsignedInt
-    "0x26": (data: number, type: { typeIndex: "0x26", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(4);
-        writeUInt32(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x26": (data, type, endian) => encodeElement(data, elementFormats.uint32, endian),
 
     // integer_scalar_unsignedShort
-    "0x25": (data: number, type: { typeIndex: "0x25", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(2);
-        writeUInt16(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x25": (data, type, endian) => encodeElement(data, elementFormats.uint16, endian),
 
     // integer_scalar_unsignedByte
-    "0x24": (data: number, type: { typeIndex: "0x24", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(1);
-        writeUInt8(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x24": (data, type, endian) => encodeElement(data, elementFormats.uint8, endian),
 
     // integer_scalar_signedLong
-    "0x23": (data: number, type: { typeIndex: "0x23", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(8);
-        writeInt64(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x23": (data, type, endian) => encodeElement(data, elementFormats.int64, endian),
 
     // integer_scalar_signedInt
-    "0x22": (data: number, type: { typeIndex: "0x22", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(4);
-        writeInt32(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x22": (data, type, endian) => encodeElement(data, elementFormats.int32, endian),
 
     // integer_scalar_signedShort
-    "0x21": (data: number, type: { typeIndex: "0x21", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(2);
-        writeInt16(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x21": (data, type, endian) => encodeElement(data, elementFormats.int16, endian),
 
     // integer_scalar_signedByte
-    "0x20": (data: number, type: { typeIndex: "0x20", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const buffer = Buffer.alloc(1);
-        writeInt8(data, buffer, 0, endian);
-        return buffer;
-    },
+    "0x20": (data, type, endian) => encodeElement(data, elementFormats.int8, endian),
 
     // boolean_fixedSizeArray
-    "0x18": (data: boolean[], type: { typeIndex: "0x18", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const resultArray: Buffer[] = [];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const bool = data[ii];
-            const boolBuffer = encodeData({ typeIndex: "0x0" }, bool, endian);
-            resultArray.push(boolBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x18": (data, type, endian) => createElementsBuffer(data, elementFormats.boolean, endian),
 
     // boolean_boundedSizeArray
-    "0x10": (data: boolean[], type: { typeIndex: "0x18", size: number, id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const bool = data[ii];
-            const boolBuffer = encodeData({ typeIndex: "0x0" }, bool, endian);
-            resultArray.push(boolBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x10": (data, type, endian) => encodeSizedArray(data, type, elementFormats.boolean, endian),
 
     // boolean_variableSizeArray
-    "0x8": (data: boolean[], type: { typeIndex: "0x18", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const sizeBuffer = createSizeBuffer(data.length, endian, type["sizeType"]);
-
-        const resultArray: Buffer[] = [sizeBuffer];
-
-        for (let ii = 0; ii < data.length; ii++) {
-            const bool = data[ii];
-            const boolBuffer = encodeData({ typeIndex: "0x0" }, bool, endian);
-            resultArray.push(boolBuffer);
-        }
-        return Buffer.concat(resultArray);
-    },
+    "0x8": (data, type, endian) => encodeSizedArray(data, type, elementFormats.boolean, endian),
 
     // boolean_scalar
-    "0x0": (data: boolean, type: { typeIndex: "0x0", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
-
-        const result = Buffer.alloc(1);
-        data === true ? writeUInt8(1, result, 0, endian) : writeUInt8(0, result, 0, endian);
-        return Buffer.from(result);
-    },
-
+    "0x0": (data, type, endian) => encodeElement(data, elementFormats.boolean, endian),
 }
-

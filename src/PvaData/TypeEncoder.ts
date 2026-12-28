@@ -1,4 +1,4 @@
-import { type_typeIndex, checkType, checkDataAndType, SIZE_TYPE } from "../PvaData/PvaData_typeEncoding"
+import { type_typeIndex, checkType, obtainElementType, SIZE_TYPE } from "./PvaData_typeEncoding"
 import { encodeData } from "./DataEncoder";
 import { createSizeBuffer, ENDIAN, writeInt16, writeInt32, writeUInt8 } from "./PvaMethods";
 
@@ -48,9 +48,8 @@ export const encodeType = (
     // type guard
     checkType(type);
 
-    const typeIndexStr = type["typeIndex"];
-
-    const encoder = TypeEncoder[typeIndexStr as type_typeIndex]; // for typescript
+    const typeIndexStr = type["typeIndex"] as type_typeIndex;
+    const encoder = TypeEncoder[typeIndexStr];
     if (encoder === undefined) {
         throw new Error(`Cannot find type encoder function for type index ${typeIndexStr}`);
     }
@@ -66,40 +65,42 @@ export const encodeType = (
     // most primitive types do not have additional data, e.g. integer_variableSizeArray_signedInt
     // some types need a "size" to indicate the array limit or size
     // the complex types need more info: name of the type, types of fields, and more
-    const payloadBuffer: Buffer = encoder(type as any, endian);
+    const payloadBuffer = encoder(type, endian);
 
     return Buffer.concat([idTagBuffer, typeIndexBuffer, payloadBuffer]);
 }
 
-const TypeEncoder = {
+/**
+ * Encode the part of a structure or union type after its type index: the name, the number of fields,
+ * then the name and the type of each field
+ */
+const encodeNameAndFields = (type: { name: string, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN): Buffer => {
+    const fields = Object.entries(type["fields"]);
+    // names are encoded as variable size strings
+    return Buffer.concat([
+        encodeData({ typeIndex: "0x60" }, type["name"], endian),
+        createSizeBuffer(fields.length, endian, type["sizeType"]),
+        ...fields.flatMap(([fieldName, fieldType]) => [encodeData({ typeIndex: "0x60" }, fieldName, endian), encodeType(fieldType, endian)]),
+    ]);
+}
+
+type type_typeEncoder = (type: any, endian: ENDIAN) => Buffer;
+
+const TypeEncoder: Partial<Record<type_typeIndex, type_typeEncoder>> = {
 
     // complex_variableSizeArray_variantUnion, 0x8a
     "0x8a": (type: { typeIndex: "0x8a", id?: number, tag?: number, sizeType?: SIZE_TYPE }, endian: ENDIAN) => {
         return Buffer.alloc(0);
     },
 
-    // complex_variableSizeArray_union_no_null, 0x89a
-    "0x89a": (type: { typeIndex: "0x89a", name: string, id?: number, tag?: number, elementId?: number, elementTag: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        const elementTypeBuffer = encodeType({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x81" }, endian);
-        return elementTypeBuffer;
-    },
-
     // complex_variableSizeArray_union, 0x89
     "0x89": (type: { typeIndex: "0x89", name: string, id?: number, tag?: number, elementId?: number, elementTag: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        const elementTypeBuffer = encodeType({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x81" }, endian);
-        return elementTypeBuffer;
-    },
-
-    // complex_variableSizeArray_structure_no_null, 0x88a
-    "0x88a": (type: { typeIndex: "0x88a", name: string, id?: number, tag?: number, elementId?: number, elementTag: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        const elementTypeBuffer = encodeType({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x80" }, endian);
-        return elementTypeBuffer;
+        return encodeType(obtainElementType(type, "0x81"), endian);
     },
 
     // complex_variableSizeArray_structure, 0x88
     "0x88": (type: { typeIndex: "0x88", name: string, id?: number, tag?: number, elementId?: number, elementTag: number, sizeType?: SIZE_TYPE, elementSizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-        const elementTypeBuffer = encodeType({ ...type, id: type["elementId"], tag: type["elementTag"], sizeType: type["elementSizeType"], elementId: undefined, elementTag: undefined, elementSizeType: undefined, typeIndex: "0x80" }, endian);
-        return elementTypeBuffer;
+        return encodeType(obtainElementType(type, "0x80"), endian);
     },
 
     // complex_scalar_boundedString, 0x83
@@ -115,49 +116,12 @@ const TypeEncoder = {
 
     // complex_scalar_union, 0x81
     "0x81": (type: { typeIndex: "0x81", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-
-        // union name is encoded as a variable size string
-        const nameBuffer = encodeData({ typeIndex: "0x60" }, type["name"], endian);
-
-        // number of fields
-        const sizeBuffer = createSizeBuffer(Object.keys(type["fields"]).length, endian, type["sizeType"]);
-
-        const fieldsTypeBuffer: Buffer[] = [];
-        for (let fieldName of Object.keys(type["fields"])) {
-            // field name is encoded as a variable size string
-            const fieldNameBuffer = encodeData({ typeIndex: "0x60" }, fieldName, endian);
-
-            // each field's type
-            const fieldType = type["fields"][fieldName];
-            const fieldTypeBuffer = encodeType(fieldType, endian);
-
-            fieldsTypeBuffer.push(fieldNameBuffer, fieldTypeBuffer);
-        }
-
-        return Buffer.concat([nameBuffer, sizeBuffer, ...fieldsTypeBuffer]);
+        return encodeNameAndFields(type, endian);
     },
 
     // complex_scalar_structure, 0x80
     "0x80": (type: { typeIndex: "0x80", name: string, id?: number, tag?: number, sizeType?: SIZE_TYPE, fields: Record<string, any> }, endian: ENDIAN) => {
-
-        // struct name is encoded as a variable size string
-        const nameBuffer = encodeData({ typeIndex: "0x60" }, type["name"], endian);
-
-        // number of fields
-        const sizeBuffer = createSizeBuffer(Object.keys(type["fields"]).length, endian, type["sizeType"]);
-
-        const fieldsTypeBuffer: Buffer[] = [];
-        for (let fieldName of Object.keys(type["fields"])) {
-            // field name is encoded as a variable size string
-            const fieldNameBuffer = encodeData({ typeIndex: "0x60" }, fieldName, endian);
-
-            // each field's type
-            const fieldType = type["fields"][fieldName];
-            const fieldTypeBuffer = encodeType(fieldType, endian);
-            fieldsTypeBuffer.push(fieldNameBuffer, fieldTypeBuffer);
-        }
-
-        return Buffer.concat([nameBuffer, sizeBuffer, ...fieldsTypeBuffer]);
+        return encodeNameAndFields(type, endian);
     },
 
     // string_fixedSizeArray, 0x78
